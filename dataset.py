@@ -8,7 +8,6 @@ def im_normalize(img):
     img = (img - np.min(img)) / (np.max(img) - np.min(img))
     return img
 
-
 class MRI_2D_Dataset_Classifier(data.Dataset):
     def __init__(self, data_path, if_test=False):
         super(MRI_2D_Dataset_Classifier, self).__init__()

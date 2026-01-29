@@ -5,4 +5,4 @@ imports like `from models.segmentation import ...` work when the project
 root is on sys.path.
 """
 
-__all__ = ["segmentation", "modelio", "energy"]
+__all__ = ["segmentation", "modelio", "energy", "template_models"]

@@ -10,8 +10,7 @@ import torch.nn as nn
 from tqdm import tqdm
 import wandb
 
-from models.segmentation import Unet3DSeg
-from models.energy import ShapeEnergyModel
+from models.template_models import TemplateModel
 # from networks_patch_old import ShapeClassifierLogits_patch
 
 from scheduler import WarmUpCosineDecayScheduler
@@ -162,16 +161,22 @@ dec_nf = args.dec if args.dec else [32, 32, 32, 32, 32, 16, 16]
 
 if args.load_model:
     # load initial model (if specified)
-    # model = ShapeClassifierLogits.load(args.load_model, device)
-    model = ShapeEnergyModel.load(args.load_model, device)
-    # model = torch.load(args.load_model)
-    model.to(device)
+    model = TemplateModel(
+        model_type='energy',
+        inshape=inshape,
+        num_classes=args.numclasses,
+        patch_size=args.patch_size,
+        device=device
+    )
+    model.load(args.load_model, device)
 else:
     # otherwise configure new model
-    model = ShapeEnergyModel(
-        inshape = inshape,
+    model = TemplateModel(
+        model_type='energy',
+        inshape=inshape,
         num_classes=args.numclasses,
-        patch_size=args.patch_size
+        patch_size=args.patch_size,
+        device=device
     )
 
 
@@ -262,9 +267,14 @@ for epoch in range(args.initial_epoch, args.epochs):
         rand_checkpoint = random.choice(checkpoints)
 
         if args.model_seg_type == 'unet':
-            model_seg = Unet3DSeg(numclasses=args.numclasses, inshape=inshape, src_feats=infeats).load(os.path.join(args.load_seg_model, rand_checkpoint), device)
+            model_seg = TemplateModel(
+                model_type='segmentation',
+                inshape=inshape,
+                num_classes=args.numclasses,
+                device=device
+            )
+            model_seg.load(os.path.join(args.load_seg_model, rand_checkpoint), device)
         
-        model_seg.to(device)
         model_seg.eval()
 
         rand_delta = random.choice(delta_list)
@@ -322,9 +332,14 @@ for epoch in range(args.initial_epoch, args.epochs):
             # load the segmentation model
             rand_checkpoint = random.choice(checkpoints)
             if args.model_seg_type == 'unet':
-                model_seg = Unet3DSeg(numclasses=args.numclasses, inshape=inshape).load(os.path.join(args.load_seg_model, rand_checkpoint), device)
+                model_seg = TemplateModel(
+                    model_type='segmentation',
+                    inshape=inshape,
+                    num_classes=args.numclasses,
+                    device=device
+                )
+                model_seg.load(os.path.join(args.load_seg_model, rand_checkpoint), device)
         
-            model_seg.to(device)
             model_seg.eval()
 
             rand_delta = random.choice(delta_list)
