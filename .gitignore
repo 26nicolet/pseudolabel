@@ -68,10 +68,10 @@ venv.bak/
 .DS_Store
 Thumbs.db
 
-# Weights and checkpoints (optional - uncomment if you don't want to track them)
-# checkpoints/*.pt
-# *.pth
-# *.ckpt
+# Weights and checkpoints
+*.pt
+*.pth
+*.ckpt
 
 # Wandb
 wandb/
