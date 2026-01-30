@@ -3,6 +3,7 @@ import numpy as np
 import torch
 import os
 from scipy.io import loadmat, savemat
+import h5py
 
 def im_normalize(img):
     img = (img - np.min(img)) / (np.max(img) - np.min(img))
@@ -31,16 +32,32 @@ class MRI_2D_Dataset_Classifier(data.Dataset):
 
 def load_data_mri_2d_classifier(data_path, file_name, if_test=False):
     # assert label_name in ['endo_seg', 'epi_seg']
-    file = loadmat(os.path.join(data_path, file_name))
-
-    input = file['im']
-    input = im_normalize(input)
-    input = input[np.newaxis, ...]
-
-    mask = np.zeros_like(file['myo_seg']) # label shape N x H x W x D
-    mask[file['myo_seg']>0.5] = 2 # label myocardium as 2
-    mask[file['endo_seg']>0.5] = 1 # label endocardium as 1 and the rest 2 becomes myocardium
-    mask = mask[np.newaxis, ...]
+    file_path = os.path.join(data_path, file_name)
+    
+    # Auto-detect file format and load accordingly
+    if file_name.endswith('.h5'):
+        file = {}
+        with h5py.File(file_path, 'r') as f:
+            for key in f.keys():
+                file[key] = np.array(f[key])
+        # H5 files have 'image' and 'label' keys
+        input = file['image']
+        input = im_normalize(input)
+        input = input[np.newaxis, ...]
+        # Label already contains segmentation (endocardium=1, myocardium=2)
+        mask = file['label']
+        mask = mask[np.newaxis, ...]
+    else:
+        # MAT files have 'im', 'endo_seg', 'myo_seg' keys
+        file = loadmat(file_path)
+        input = file['im']
+        input = im_normalize(input)
+        input = input[np.newaxis, ...]
+        # Construct mask from separate segmentations
+        mask = np.zeros_like(file['myo_seg'])
+        mask[file['myo_seg']>0.5] = 2  # label myocardium as 2
+        mask[file['endo_seg']>0.5] = 1  # label endocardium as 1
+        mask = mask[np.newaxis, ...]
    
     label = 1
     label = np.array(label)
@@ -80,19 +97,28 @@ class MRI_2D_Dataset(data.Dataset):
 
 def load_data_mri_2d(data_path, file_name, if_test=False):
     # assert label_name in ['endo_seg', 'epi_seg']
-    file = loadmat(os.path.join(data_path, file_name))
-
-    input = file['im']
-    input = im_normalize(input)
-
-    # label = file[label_name]
-    # label_endo = file['endo_seg']
-    # label_myo = file['epi_seg'] - file['endo_seg']
-
-    # label_endo ==1 and label_myo == 2
-    label = np.zeros_like(file['myo_seg']) # label shape N x H x W x D
-    label[file['myo_seg']>0.5] = 2 # label myocardium as 2
-    label[file['endo_seg']>0.5] = 1 # label endocardium as 1 and the rest 2 becomes myocardium
+    file_path = os.path.join(data_path, file_name)
+    
+    # Auto-detect file format and load accordingly
+    if file_name.endswith('.h5'):
+        file = {}
+        with h5py.File(file_path, 'r') as f:
+            for key in f.keys():
+                file[key] = np.array(f[key])
+        # H5 files have 'image', 'label', 'scribble' keys
+        input = file['image']
+        input = im_normalize(input)
+        # Label already contains segmentation (endocardium=1, myocardium=2)
+        label = file['label']
+    else:
+        # MAT files have 'im', 'endo_seg', 'myo_seg' keys
+        file = loadmat(file_path)
+        input = file['im']
+        input = im_normalize(input)
+        # Construct label from separate segmentations
+        label = np.zeros_like(file['myo_seg'])
+        label[file['myo_seg']>0.5] = 2  # label myocardium as 2
+        label[file['endo_seg']>0.5] = 1  # label endocardium as 1
    
     input = input[np.newaxis, ...]
     label = label[np.newaxis, ...] # required for train_patch
@@ -125,7 +151,16 @@ class GMSCDataset(data.Dataset):
 
 
 def load_data_gmsc(data_path, file_name, if_test=False):
-    file = loadmat(os.path.join(data_path, file_name))
+    file_path = os.path.join(data_path, file_name)
+    
+    # Auto-detect file format and load accordingly
+    if file_name.endswith('.h5'):
+        file = {}
+        with h5py.File(file_path, 'r') as f:
+            for key in f.keys():
+                file[key] = np.array(f[key])
+    else:
+        file = loadmat(file_path)
 
     input = file['im']
     input = im_normalize(input)
@@ -173,7 +208,16 @@ class ChestXrayDataset(data.Dataset):
 
 
 def load_data_chestxray(data_path, file_name, if_test=False):
-    file = loadmat(os.path.join(data_path, file_name))
+    file_path = os.path.join(data_path, file_name)
+    
+    # Auto-detect file format and load accordingly
+    if file_name.endswith('.h5'):
+        file = {}
+        with h5py.File(file_path, 'r') as f:
+            for key in f.keys():
+                file[key] = np.array(f[key])
+    else:
+        file = loadmat(file_path)
 
     input = file['im']
     input = im_normalize(input)

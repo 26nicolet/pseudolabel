@@ -101,8 +101,8 @@ assert args.augmentation in ['spatial_aug']
 assert args.model_seg_type in ['unet']
 
 print(os.listdir('../../'))
-train_files = glob.glob(os.path.join('../../Dataset/', args.dataset, 'train/*.mat')) 
-valid_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'val/*.mat'))
+train_files = glob.glob(os.path.join('../../Dataset/', args.dataset, 'train/*.h5')) 
+valid_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'val/*.h5'))
 assert len(train_files) > 0, 'Could not find any training data.'
 assert len(valid_files) > 0, 'Could not find any validation data.'
 
