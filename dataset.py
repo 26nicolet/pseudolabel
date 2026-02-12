@@ -185,26 +185,27 @@ def load_data_mri_2d_classifier(data_path, file_name, if_test=False):
 
 
 class MRI_2D_Dataset(data.Dataset):
-    def __init__(self, data_path, if_test=False):
+    def __init__(self, data_path, if_test=False, crop_size=256):
         super(MRI_2D_Dataset, self).__init__()
         self.data_path = data_path
         self.file_names = os.listdir(data_path)
         self.if_test = if_test
+        self.crop_size = crop_size
         super().__init__()
 
     def __getitem__(self, index):
 
         if self.if_test:
-            input, label, file_name = load_data_mri_2d(self.data_path, self.file_names[index], self.if_test)
+            input, label, file_name = load_data_mri_2d(self.data_path, self.file_names[index], self.if_test, self.crop_size)
             return input, label, file_name
         else:
-            input, label = load_data_mri_2d(self.data_path, self.file_names[index], self.if_test)
+            input, label = load_data_mri_2d(self.data_path, self.file_names[index], self.if_test, self.crop_size)
             return input, label
 
     def __len__(self):
         return len(self.file_names)
 
-def load_data_mri_2d(data_path, file_name, if_test=False):
+def load_data_mri_2d(data_path, file_name, if_test=False, crop_size=128):
     # assert label_name in ['endo_seg', 'epi_seg']
     file_path = os.path.join(data_path, file_name)
     
@@ -229,8 +230,8 @@ def load_data_mri_2d(data_path, file_name, if_test=False):
         label[file['myo_seg']>0.5] = 2  # label myocardium as 2
         label[file['endo_seg']>0.5] = 1  # label endocardium as 1
     
-    # Crop to 128x128 around myocardium centroid (following ACDC paper)
-    input, label = crop_to_centroid(input, label, crop_size=128)
+    # Crop to crop_size around myocardium centroid (following ACDC paper)
+    input, label = crop_to_centroid(input, label, crop_size=crop_size)
    
     input = input[np.newaxis, ...]
     label = label[np.newaxis, ...] # required for train_patch
@@ -250,7 +251,6 @@ class GMSCDataset(data.Dataset):
         super().__init__()
 
     def __getitem__(self, index):
-
         if self.if_test:
             input, label, file_name = load_data_gmsc(self.data_path, self.file_names[index], self.if_test)
             return input, label, file_name

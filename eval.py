@@ -5,7 +5,8 @@ Unified evaluation script for segmentation model across multiple datasets:
   - MnM:     NIfTI 4D, labels 0=BG, 1=LV, 2=MYO, 3=RV
   - MyoPS:   NIfTI 3D (C0/bSSFP), labels 0=BG, 200=LV, 500=RV, 600=Myo, 1220=scar, 2221=edema
              (only train set has ground truth; test set is inference-only)
-  - LVQuant: .mat files, NO ground truth labels (inference-only, saves predictions)
+  - LVQuant: .mat files, train split has endo/epi ground truth masks;
+             test split is inference-only (no labels, saves predictions)
 
 Model convention (3 classes): 0=Background, 1=Endo/LV, 2=Myocardium
 
@@ -14,7 +15,8 @@ Usage:
   python eval.py --dataset MnM
   python eval.py --dataset MyoPS          # uses train split (has labels)
   python eval.py --dataset MyoPS --split test  # inference-only (no labels)
-  python eval.py --dataset LVQuant        # inference-only (no labels)
+  python eval.py --dataset LVQuant        # uses train split (has labels)
+  python eval.py --dataset LVQuant --split test  # inference-only (no labels)
 """
 
 import os
@@ -30,7 +32,8 @@ from scipy.ndimage import zoom, center_of_mass, binary_erosion, generate_binary_
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from models.segmentation import Unet3DSeg
-from dataset import im_normalize
+from dataset import im_normalize, MRI_2D_Dataset
+from torch.utils.data import DataLoader
 
 # ──────────────────────────────────────────────────────────────────────
 # Metrics
@@ -57,25 +60,37 @@ def compute_iou(pred, target, num_classes=3):
         scores.append(1.0 if union == 0 and inter == 0 else (0.0 if union == 0 else inter / union))
     return np.array(scores)
 
-
-def compute_asd(pred, target, num_classes=3, spacing=1.0):
-    """Per-class Average Surface Distance (mm)."""
+def compute_asd(pred, target, num_classes=3):
+    """
+    Per-class Average Surface Distance (in pixels).
+    ASD = (sum of min-dists from ∂Ŝ→∂S + sum of min-dists from ∂S→∂Ŝ) / (|∂Ŝ| + |∂S|)
+    """
     struct = generate_binary_structure(2, 1)
     scores = []
     for c in range(num_classes):
         p = (pred == c).astype(bool)
         t = (target == c).astype(bool)
         if (not p.any()) or (not t.any()):
+            # DEBUG: suspected empty mask issue
+            if c == 2: 
+                print(f"[DEBUG] Class {c} empty mask. Pred sum: {p.sum()}, Target sum: {t.sum()}")
             scores.append(np.nan)
             continue
         p_bnd = np.logical_xor(p, binary_erosion(p, structure=struct))
         t_bnd = np.logical_xor(t, binary_erosion(t, structure=struct))
         if (not p_bnd.any()) or (not t_bnd.any()):
+            # DEBUG: suspected empty boundary issue
+            if c == 2:
+                print(f"[DEBUG] Class {c} empty boundary. Pred sum: {p.sum()}, Target sum: {t.sum()}")
+                print(f"        Pred bnd: {p_bnd.sum()}, Target bnd: {t_bnd.sum()}")
             scores.append(np.nan)
             continue
-        dt_p = distance_transform_edt(~p_bnd, sampling=spacing)
-        dt_t = distance_transform_edt(~t_bnd, sampling=spacing)
-        scores.append((dt_t[p_bnd].mean() + dt_p[t_bnd].mean()) / 2.0)
+        dt_p = distance_transform_edt(~p_bnd)   # dist to nearest pred boundary pixel
+        dt_t = distance_transform_edt(~t_bnd)   # dist to nearest target boundary pixel
+        sum_pred_to_target = dt_t[p_bnd].sum()   # sum of min-dists from ∂Ŝ to ∂S
+        sum_target_to_pred = dt_p[t_bnd].sum()   # sum of min-dists from ∂S to ∂Ŝ
+        n_total = p_bnd.sum() + t_bnd.sum()      # |∂Ŝ| + |∂S|
+        scores.append((sum_pred_to_target + sum_target_to_pred) / n_total)
     return np.array(scores)
 
 
@@ -273,130 +288,135 @@ def eval_mnm(model, data_path, device, crop_size=256, num_classes=3):
 
 def eval_myops(model, data_path, device, crop_size=256, num_classes=3):
     """
-    Evaluate on MyoPS dataset (NIfTI, C0/bSSFP sequence only).
-    Only train split has ground truth (_gd.nii.gz).
-    Test split runs inference-only and saves predictions.
+    Evaluate on MyoPS dataset using the preprocessed MRI_2D_Dataset format (.mat files).
+    Assumes data is preprocessed into 2D slices with labels (im, endo_seg, myo_seg).
     """
-    import nibabel as nib
+    print(f"  Loading MyoPS data from {data_path} using MRI_2D_Dataset (crop={crop_size})")
 
-    cases = sorted([d for d in os.listdir(data_path)
-                    if os.path.isdir(os.path.join(data_path, d))])
-    assert len(cases) > 0, f"No case folders in {data_path}"
+    # Use if_test=True to get filenames, though we mainly need metrics here
+    dataset = MRI_2D_Dataset(data_path, if_test=True, crop_size=crop_size)
+    
+    if len(dataset) == 0:
+        print("  Warning: No files found in dataset path.")
+        return np.array([]), np.array([]), np.array([])
 
-    # Detect whether we have ground truth
-    has_gt = any(
-        os.path.exists(os.path.join(data_path, c, f'{c}_gd.nii.gz'))
-        for c in cases
-    )
-
-    if has_gt:
-        print(f"  Found {len(cases)} cases WITH ground truth")
-        return _eval_myops_with_gt(model, data_path, cases, device, crop_size, num_classes)
-    else:
-        print(f"  Found {len(cases)} cases WITHOUT ground truth (inference-only)")
-        return _infer_myops(model, data_path, cases, device, crop_size, num_classes)
-
-
-def _eval_myops_with_gt(model, data_path, cases, device, crop_size, num_classes):
-    """MyoPS with ground truth (train split)."""
-    import nibabel as nib
-
+    loader = DataLoader(dataset, batch_size=1, shuffle=False)
+        
     all_dice, all_iou, all_asd = [], [], []
-
+    
+    model.eval()
     with torch.no_grad():
-        for case in tqdm(cases, desc='MyoPS (eval)'):
-            cdir = os.path.join(data_path, case)
-            c0_path = os.path.join(cdir, f'{case}_C0.nii.gz')
-            gd_path = os.path.join(cdir, f'{case}_gd.nii.gz')
-            if not os.path.exists(c0_path) or not os.path.exists(gd_path):
-                continue
-
-            img_nii = nib.load(c0_path)
-            gd_nii = nib.load(gd_path)
-            img_vol = img_nii.get_fdata()
-            gd_vol = gd_nii.get_fdata().astype(int)
-            pixdim = img_nii.header['pixdim'][1:3]
-
-            # Find reference slice (most myocardium) for crop centering
-            myo_per_slice = [((gd_vol[:, :, s] == 600) |
-                              (gd_vol[:, :, s] == 1220) |
-                              (gd_vol[:, :, s] == 2221)).sum()
-                             for s in range(gd_vol.shape[2])]
-            ref_slice = int(np.argmax(myo_per_slice))
-            ref_lbl = remap_myops(gd_vol[:, :, ref_slice])
-            _, ref_lbl_r = resample_slice(ref_lbl.astype(float), pixdim, label=ref_lbl)
-            crop_center = find_crop_center(ref_lbl_r, class_id=2)
-
-            for s in range(img_vol.shape[2]):
-                img_s = img_vol[:, :, s]
-                gd_s = remap_myops(gd_vol[:, :, s])
-
-                img_r, gd_r = resample_slice(img_s, pixdim, label=gd_s)
-                img_r = im_normalize(img_r)
-
-                img_c, gd_c = center_crop(img_r, crop_size, label=gd_r, center=crop_center)
-
-                x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
-                pred = model(x).argmax(dim=1).cpu().numpy()[0]
-
-                all_dice.append(compute_dice(pred, gd_c, num_classes))
-                all_iou.append(compute_iou(pred, gd_c, num_classes))
-                all_asd.append(compute_asd(pred, gd_c, num_classes))
-
+        for batch in tqdm(loader, desc='MyoPS (MRI_2D)'):
+            # unpack
+            if len(batch) == 3:
+                img, label, fname = batch
+            else:
+                img, label = batch
+                
+            img = img.float().to(device)
+            # MRI_2D_Dataset returns label as (1, H, W) -> DataLoader (B, 1, H, W)
+            # Squeeze to get (H, W) for metric calculation (batch_size=1)
+            label_np = label.squeeze().numpy() 
+            
+            # Predict
+            output = model(img)
+            pred = output.argmax(dim=1).cpu().numpy()[0] # (H, W)
+            
+            # Label
+            gt = label_np
+            
+            all_dice.append(compute_dice(pred, gt, num_classes))
+            all_iou.append(compute_iou(pred, gt, num_classes))
+            all_asd.append(compute_asd(pred, gt, num_classes))
+            
     return np.array(all_dice), np.array(all_iou), np.array(all_asd)
 
 
-def _infer_myops(model, data_path, cases, device, crop_size, num_classes):
-    """MyoPS inference-only (test split, no labels)."""
-    import nibabel as nib
-
-    predictions = {}
-
-    with torch.no_grad():
-        for case in tqdm(cases, desc='MyoPS (infer)'):
-            cdir = os.path.join(data_path, case)
-            c0_path = os.path.join(cdir, f'{case}_C0.nii.gz')
-            if not os.path.exists(c0_path):
-                continue
-
-            img_nii = nib.load(c0_path)
-            img_vol = img_nii.get_fdata()
-            pixdim = img_nii.header['pixdim'][1:3]
-
-            case_preds = []
-            for s in range(img_vol.shape[2]):
-                img_s = img_vol[:, :, s]
-                img_r = resample_slice(img_s, pixdim)
-                img_r = im_normalize(img_r)
-
-                # Use image center for cropping (no labels available)
-                img_c = center_crop(img_r, crop_size)
-
-                x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
-                pred = model(x).argmax(dim=1).cpu().numpy()[0]
-                case_preds.append(pred)
-
-            predictions[case] = np.stack(case_preds, axis=0)  # (slices, H, W)
-
-    return predictions
+def remap_lvquant(endo, epi):
+    """LVQuant: endo (filled LV mask) + epi (filled LV+Myo mask) → Model: 0=BG,1=LV,2=Myo."""
+    label = np.zeros_like(endo, dtype=int)
+    label[epi > 0.5] = 2    # Myocardium (epi region)
+    label[endo > 0.5] = 1   # LV blood pool (endo overrides myo inside)
+    return label
 
 
 def eval_lvquant(model, data_path, device, crop_size=256, num_classes=3):
     """
-    LVQuant: .mat files with 'image' (20, 512, 512) and 'pix_spacing'.
-    NO ground truth labels — inference-only, saves predictions.
+    LVQuant: .mat files.
+    Train split has ground truth (endo/epi masks), image shape (H, W, 20).
+    Test split is inference-only (no GT), image shape (20, H, W).
     """
     files = sorted([f for f in os.listdir(data_path) if f.endswith('.mat')])
     assert len(files) > 0, f"No .mat files found in {data_path}"
-    print(f"  Found {len(files)} .mat files (inference-only, no GT labels)")
 
+    # Detect ground truth by checking the first file for 'endo' key
+    sample = loadmat(os.path.join(data_path, files[0]))
+    has_gt = 'endo' in sample and 'epi' in sample
+
+    if has_gt:
+        print(f"  Found {len(files)} .mat files WITH ground truth (endo/epi)")
+        return _eval_lvquant_with_gt(model, data_path, files, device, crop_size, num_classes)
+    else:
+        print(f"  Found {len(files)} .mat files (inference-only, no GT labels)")
+        return _infer_lvquant(model, data_path, files, device, crop_size, num_classes)
+
+
+def _eval_lvquant_with_gt(model, data_path, files, device, crop_size, num_classes):
+    """LVQuant with ground truth (train split). Images are (H, W, 20)."""
+    all_dice, all_iou, all_asd = [], [], []
+
+    with torch.no_grad():
+        for fname in tqdm(files, desc='LVQuant (eval)'):
+            mat = loadmat(os.path.join(data_path, fname))
+            img_vol = mat['image']        # (H, W, 20)
+            endo_vol = mat['endo']        # (H, W, 20)
+            epi_vol = mat['epi']          # (H, W, 20)
+            pix_sp_val = mat['pix_spacing'].flatten()[0]  # scalar spacing
+            pix_sp = np.array([pix_sp_val, pix_sp_val])   # isotropic
+
+            n_frames = img_vol.shape[2]
+
+            # Build label volume and find reference frame for crop center
+            # Use frame with most myocardium for centering
+            myo_counts = []
+            for t in range(n_frames):
+                lbl_t = remap_lvquant(endo_vol[:, :, t], epi_vol[:, :, t])
+                myo_counts.append((lbl_t == 2).sum())
+            ref_frame = int(np.argmax(myo_counts))
+
+            ref_lbl = remap_lvquant(endo_vol[:, :, ref_frame], epi_vol[:, :, ref_frame])
+            _, ref_lbl_r = resample_slice(ref_lbl.astype(float), pix_sp, label=ref_lbl)
+            crop_center = find_crop_center(ref_lbl_r, class_id=2)
+
+            for t in range(n_frames):
+                img_s = img_vol[:, :, t].astype(float)
+                lbl_s = remap_lvquant(endo_vol[:, :, t], epi_vol[:, :, t])
+
+                img_r, lbl_r = resample_slice(img_s, pix_sp, label=lbl_s)
+                img_r = im_normalize(img_r)
+
+                img_c, lbl_c = center_crop(img_r, crop_size, label=lbl_r, center=crop_center)
+
+                x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
+                pred = model(x).argmax(dim=1).cpu().numpy()[0]
+
+                all_dice.append(compute_dice(pred, lbl_c, num_classes))
+                all_iou.append(compute_iou(pred, lbl_c, num_classes))
+                all_asd.append(compute_asd(pred, lbl_c, num_classes))
+
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+
+
+def _infer_lvquant(model, data_path, files, device, crop_size, num_classes):
+    """LVQuant inference-only (test split, no labels). Images are (20, H, W)."""
     predictions = {}
 
     with torch.no_grad():
         for fname in tqdm(files, desc='LVQuant (infer)'):
             mat = loadmat(os.path.join(data_path, fname))
             img_vol = mat['image']           # (20, 512, 512)
-            pix_sp = mat['pix_spacing'].flatten()  # (2,) pixel spacing in mm
+            pix_sp_val = mat['pix_spacing'].flatten()[0]
+            pix_sp = np.array([pix_sp_val, pix_sp_val])
 
             case_preds = []
             for s in range(img_vol.shape[0]):
@@ -417,7 +437,7 @@ def eval_lvquant(model, data_path, device, crop_size=256, num_classes=3):
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Reporting
+# Report metrics
 # ──────────────────────────────────────────────────────────────────────
 
 CLASS_NAMES = ['Background', 'Endo/LV', 'Myocardium']
@@ -436,8 +456,8 @@ def print_metrics(dataset_name, all_dice, all_iou, all_asd):
     print(f"\n  Overall (excl. background):")
     print(f"    Mean Dice : {np.mean(mean_dice[1:]):.4f}")
     print(f"    Mean IoU  : {np.mean(mean_iou[1:]):.4f}")
-    print(f"    Mean ASD  : {np.nanmean(mean_asd[1:]):.4f} mm")
-    print(f"\n  {'Class':<25s} {'Dice':>8s} {'IoU':>8s} {'ASD(mm)':>8s}")
+    print(f"    Mean ASD  : {np.nanmean(mean_asd[1:]):.4f} px")
+    print(f"\n  {'Class':<25s} {'Dice':>8s} {'IoU':>8s} {'ASD(px)':>8s}")
     print(f"  {'-'*51}")
     for i, name in enumerate(CLASS_NAMES):
         print(f"  {name:<25s} {mean_dice[i]:8.4f} {mean_iou[i]:8.4f} {mean_asd[i]:8.4f}")
@@ -468,18 +488,13 @@ def save_predictions(output_dir, dataset_name, predictions):
     print(f"  Predictions saved to: {pred_dir} ({len(predictions)} files)")
 
 
-# ──────────────────────────────────────────────────────────────────────
-# Main
-# ──────────────────────────────────────────────────────────────────────
-
-# Default data paths (relative to this script at Code/pttea_seg/)
+# Default relative data paths
 DATASET_DEFAULTS = {
     'ACDC':    '../../Dataset/ACDC/test',
-    'MnM':     '../../Dataset/OpenDataset/Testing',
-    'MyoPS':   '../../Dataset/MyoPS/train',   # train has GT; use --split test for inference
-    'LVQuant': '../../Dataset/LVQuant',
+    'MnM':     '../../Dataset/MnM/Testing',
+    'MyoPS':   '/home/accts/nt428/THESIS/Code/pttea_seg/MyoPS_Processed/adaptation_test_set',   # processed .mat files
+    'LVQuant': '../../Dataset/LVQuant/train',
 }
-
 
 def main():
     parser = argparse.ArgumentParser(description='Unified segmentation evaluation')
@@ -500,15 +515,15 @@ def main():
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'])
     args = parser.parse_args()
 
-    # Resolve data path
     if args.data_path is None:
         args.data_path = DATASET_DEFAULTS[args.dataset]
-        # Handle MyoPS split override
+        # Handle split override for MyoPS and LVQuant
         if args.dataset == 'MyoPS' and args.split:
             args.data_path = f'../../Dataset/MyoPS/{args.split}'
+        elif args.dataset == 'LVQuant' and args.split:
+            args.data_path = f'../../Dataset/LVQuant/{args.split}'
     print(f"Data path: {os.path.abspath(args.data_path)}")
 
-    # Device
     device = torch.device(args.device if args.device == 'cuda' and torch.cuda.is_available() else 'cpu')
     print(f"Device: {device}")
 
@@ -518,7 +533,6 @@ def main():
     model.eval()
     print(f"Model config: {model.config}")
 
-    # Dispatch
     print(f"\nEvaluating on {args.dataset}...")
 
     if args.dataset == 'ACDC':
@@ -543,8 +557,15 @@ def main():
             save_predictions(args.output_dir, 'MyoPS', result)
 
     elif args.dataset == 'LVQuant':
-        predictions = eval_lvquant(model, args.data_path, device, args.crop_size, args.num_classes)
-        save_predictions(args.output_dir, 'LVQuant', predictions)
+        result = eval_lvquant(model, args.data_path, device, args.crop_size, args.num_classes)
+        if isinstance(result, tuple):
+            # Has GT → metrics returned
+            dice, iou, asd = result
+            print_metrics('LVQuant', dice, iou, asd)
+            save_metrics(args.output_dir, 'LVQuant', dice, iou, asd)
+        else:
+            # Inference-only → predictions dict returned
+            save_predictions(args.output_dir, 'LVQuant', result)
 
     print("Done.")
 
