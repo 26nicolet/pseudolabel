@@ -81,6 +81,7 @@ args = parser.parse_args()
 
 
 assert args.dataset in [
+                        'ACDC_small',
                         'ACDC',
                         'MnM',
                         'LVQuant',
@@ -106,7 +107,7 @@ valid_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'val/*.h5'))
 assert len(train_files) > 0, 'Could not find any training data.'
 assert len(valid_files) > 0, 'Could not find any validation data.'
 
-if args.dataset == 'ACDC' or args.dataset == 'MnM' or args.dataset == 'LVQuant' or args.dataset == 'MyoPS':
+if args.dataset == 'ACDC_small' or args.dataset == 'ACDC' or args.dataset == 'MnM' or args.dataset == 'LVQuant' or args.dataset == 'MyoPS':
     train_set = MRI_2D_Dataset(os.path.join('../../Dataset/', args.dataset, 'train'))
     valid_set = MRI_2D_Dataset(os.path.join('../../Dataset/', args.dataset, 'val'))
 

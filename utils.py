@@ -14,12 +14,23 @@ def convert_to_one_hot(tensor, ndim, num_classes):
 
 
 def convert_to_onehot(mask, num_classes):
-    # assert the mask has shape B x 1 x H x W
-    # print('inside convert_to_onehot num_classes:', num_classes)
-    # print('mask shape:', mask.shape)
-    # print('mask max:', torch.max(mask))
+    # assert the mask has shape B x 1 x H x W (or B x 1 x 1 x H x W with extra dim)
+    print('inside convert_to_onehot num_classes:', num_classes)
 
-    onehot = nn.functional.one_hot(mask.long().squeeze(1), num_classes).permute(0, 3, 1, 2).float()
+    # clean the mask s.t. it only contains values from 0 to num_classes-1
+    mask_clean = mask.clone()
+    mask_clean[mask_clean >= num_classes] = 0
+
+    # Squeeze all channel dimensions, keeping only batch and spatial dims
+    # This handles both [B, 1, H, W] and [B, 1, 1, H, W] cases
+    while mask_clean.ndim > 3 and mask_clean.shape[1] == 1:
+        mask_clean = mask_clean.squeeze(1)
+    
+    print('mask shape:', mask_clean.shape)
+    print('mask max:', torch.max(mask_clean))
+
+    # Now mask_clean should be [B, H, W]
+    onehot = nn.functional.one_hot(mask_clean.long(), num_classes).permute(0, 3, 1, 2).float()
 
     return onehot
 
@@ -36,9 +47,9 @@ def apply_random_augmentation_onehot(mask1, mask2, aug_func, numclasses):
     mask1 = onehot_to_mask(mask1)
     mask2 = onehot_to_mask(mask2)
 
-    # print(mask1.shape, mask2.shape)
+    print(mask1.shape, mask2.shape)
 
-    mask1, mask2 = aug_func(mask1.squeeze(1), mask2.squeeze(1)) # be careful when batchsize=1
+    mask1, mask2 = aug_func(mask1, mask2) # be careful when batchsize=1
 
     mask1 = convert_to_onehot(mask1, numclasses)
     mask2 = convert_to_onehot(mask2, numclasses)

@@ -72,6 +72,20 @@ class LoadableModel(nn.Module):
         Load a python model configuration and weights.
         """
         checkpoint = torch.load(path, map_location=torch.device(device))
-        model = cls(**checkpoint['config'])
+        config = checkpoint['config']
+        
+        # Handle parameter name mismatches for backwards compatibility
+        # Convert between 'num_classes' and 'numclasses' based on what this model expects
+        if cls.__name__ == 'Unet3DSeg':
+            # Unet3DSeg expects 'numclasses'
+            if 'num_classes' in config:
+                config['numclasses'] = config.pop('num_classes')
+        elif cls.__name__ == 'ShapeEnergyModel':
+            # ShapeEnergyModel expects 'num_classes'
+            if 'numclasses' in config:
+                config['num_classes'] = config.pop('numclasses')
+        
+        model = cls(**config)
         model.load_state_dict(checkpoint['model_state'], strict=False)
+        model.to(device)
         return model

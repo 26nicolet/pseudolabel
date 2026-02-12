@@ -4,23 +4,24 @@
 
 # Set GPU device
 export CUDA_VISIBLE_DEVICES=0
+export CUDA_LAUNCH_BLOCKING=1
 
 # Training parameters
-DATASET="ACDC"
-BATCH_SIZE=32
+DATASET="ACDC_small"
+BATCH_SIZE=8
 MODEL_DIR="checkpoints"
 IMAGE_LOSS="bce"
 EPOCHS=150
-NUM_CLASSES=4  # ACDC: background + LV + MYO + RV
+NUM_CLASSES=3  # background + LV + MYO
 TRANSFORM_TYPE="adv"
 AUGMENTATION="spatial_aug"
 MODEL_SEG_TYPE="unet"
-PATCH_SIZE=16
+PATCH_SIZE=8
 LR=1e-4
 SAVE_FREQ=20
 
 # Path to pretrained segmentation model
-LOAD_SEG_MODEL="checkpoints/unet_acdc_seg.pt"
+LOAD_SEG_MODEL="checkpoints"
 
 # Experiment name for wandb logging
 WANDB_NAME="acdc_energy_training_$(date +%Y%m%d_%H%M%S)"

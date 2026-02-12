@@ -90,12 +90,27 @@ class SpatialAugmentation: # fix for the number of classes
             patch[(noise < self.noise_prob / 2) & (mask_patch == 0)] = class_idx  # Salt for class class_idx
 
         # Expand noise to neighboring pixels
+        if patch.ndim == 3:
+            patch_input = patch.unsqueeze(0) 
+        else: 
+            # Fallback if patch was 2D [ph, pw]
+            patch_input = patch.unsqueeze(0).unsqueeze(0)
+
         kernel_size = (expansion_size, expansion_size)
-        expanded_patch = F.max_pool2d(patch.unsqueeze(0).unsqueeze(0), kernel_size=kernel_size, stride=1, padding=expansion_size // 2)
-        expanded_patch = expanded_patch.squeeze()  # Remove extra dimensions
+        expanded_patch = F.max_pool2d(patch_input, kernel_size=kernel_size, stride=1, padding=expansion_size // 2)
+
+        # Remove extra dimensions
+        if patch.ndim == 3:
+            expanded_patch = expanded_patch.squeeze(0)
+        else:
+            expanded_patch = expanded_patch.squeeze()
 
         # Ensure the expanded patch has the same size as the original
-        expanded_patch = expanded_patch[:ph, :pw]  # Crop if needed to match original patch size
+        # Handle both 2D [ph, pw] and 3D [C, ph, pw] cases
+        if expanded_patch.ndim == 3:
+            expanded_patch = expanded_patch[..., :ph, :pw]  # Crop to [C, ph, pw]
+        else:
+            expanded_patch = expanded_patch[:ph, :pw]  # Crop to [ph, pw]
 
         # Insert the modified patch back into the mask_adv
         mask[..., x:x+ph, y:y+pw] = expanded_patch
@@ -103,12 +118,16 @@ class SpatialAugmentation: # fix for the number of classes
         return mask
 
     def apply_spatial_transforms(self, mask, mask_adv):
-        B, H, W = mask.shape
+        if mask.ndim == 4:
+            B, C, H, W = mask.shape
+        else:
+            B, H, W = mask.shape
+            # Only unsqueeze if it was actually missing the channel dim
+            mask = mask.unsqueeze(1)
+            mask_adv = mask_adv.unsqueeze(1)
+
         augmented_mask = torch.empty_like(mask)
         augmented_mask_adv = torch.empty_like(mask_adv)
-        
-        mask = mask.unsqueeze(1)
-        mask_adv = mask_adv.unsqueeze(1)
         
         for i in range(B):
             data = {"mask": mask[i], "mask_adv": mask_adv[i]}

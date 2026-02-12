@@ -3,11 +3,118 @@ import numpy as np
 import torch
 import os
 from scipy.io import loadmat, savemat
+from scipy.ndimage import center_of_mass
 import h5py
 
 def im_normalize(img):
     img = (img - np.min(img)) / (np.max(img) - np.min(img))
     return img
+
+def crop_to_centroid(img, mask, crop_size=128):
+    """
+    Crops the image and mask around the centroid of the myocardium (label 2).
+    center crop with respect to myocardium centroid.
+    
+    Args:
+        img: input image (H, W)
+        mask: mask/label (H, W)
+        crop_size: size of square crop (default 128 matching paper)
+    
+    Returns:
+        img_cropped, mask_cropped: both (crop_size, crop_size)
+    """
+    # print(f"Before squeeze - img: {img.shape}, mask: {mask.shape}")
+    # Ensure 2D inputs (squeeze any extra dimensions)
+    if img.ndim > 2:
+        img = np.squeeze(img)
+    if mask.ndim > 2:
+        mask = np.squeeze(mask)
+    
+    # Find the centroid of the myocardium (label 2)
+    # If no myocardium is present, fall back to the center of the image
+    if np.any(mask == 2):
+        centroid = center_of_mass(mask == 2)
+        cy, cx = int(centroid[0]), int(centroid[1])
+    else:
+        cy, cx = img.shape[0] // 2, img.shape[1] // 2
+    
+    # Calculate crop coordinates
+    half_size = crop_size // 2
+    
+    # Calculate boundaries
+    start_y = cy - half_size
+    end_y = cy + half_size
+    start_x = cx - half_size
+    end_x = cx + half_size
+    
+    # Handle boundary conditions (if centroid is too close to edge)
+    if start_y < 0:
+        start_y = 0
+        end_y = crop_size
+    if start_x < 0:
+        start_x = 0
+        end_x = crop_size
+    if end_y > img.shape[0]:
+        end_y = img.shape[0]
+        start_y = max(0, img.shape[0] - crop_size)
+    if end_x > img.shape[1]:
+        end_x = img.shape[1]
+        start_x = max(0, img.shape[1] - crop_size)
+    
+    # Perform the crop
+    img_cropped = img[start_y:end_y, start_x:end_x]
+    mask_cropped = mask[start_y:end_y, start_x:end_x]
+    
+    # If image is smaller than crop_size, pad it
+    if img_cropped.shape[0] < crop_size or img_cropped.shape[1] < crop_size:
+        pad_h = max(0, crop_size - img_cropped.shape[0])
+        pad_w = max(0, crop_size - img_cropped.shape[1])
+        img_cropped = np.pad(img_cropped, ((0, pad_h), (0, pad_w)), mode='constant', constant_values=0)
+        mask_cropped = np.pad(mask_cropped, ((0, pad_h), (0, pad_w)), mode='constant', constant_values=0)
+    
+    return img_cropped, mask_cropped
+
+def pad_to_multiple(img, mask, multiple=16):
+    """
+    Pad image and mask to dimensions that are multiples of `multiple`.
+    This ensures compatibility with UNet architectures that use pooling.
+    
+    Args:
+        img: input image array (C, H, W) or (H, W)
+        mask: mask/label array (C, H, W) or (H, W)
+        multiple: target multiple (default 16 for 4 pooling layers: 2^4=16)
+    
+    Returns:
+        padded_img, padded_mask
+    """
+    # Get spatial dimensions (last 2 dims)
+    if img.ndim == 3:
+        h, w = img.shape[-2:]
+    else:
+        h, w = img.shape
+    
+    # Calculate padding needed
+    new_h = int(np.ceil(h / multiple) * multiple)
+    new_w = int(np.ceil(w / multiple) * multiple)
+    
+    pad_h = new_h - h
+    pad_w = new_w - w
+    
+    # Pad symmetrically
+    pad_top = pad_h // 2
+    pad_bottom = pad_h - pad_top
+    pad_left = pad_w // 2
+    pad_right = pad_w - pad_left
+    
+    # Apply padding
+    if img.ndim == 3:
+        img = np.pad(img, ((0, 0), (pad_top, pad_bottom), (pad_left, pad_right)), mode='constant', constant_values=0)
+        mask = np.pad(mask, ((0, 0), (pad_top, pad_bottom), (pad_left, pad_right)), mode='constant', constant_values=0)
+    else:
+        img = np.pad(img, ((pad_top, pad_bottom), (pad_left, pad_right)), mode='constant', constant_values=0)
+        mask = np.pad(mask, ((pad_top, pad_bottom), (pad_left, pad_right)), mode='constant', constant_values=0)
+    
+    return img, mask
 
 class MRI_2D_Dataset_Classifier(data.Dataset):
     def __init__(self, data_path, if_test=False):
@@ -43,21 +150,23 @@ def load_data_mri_2d_classifier(data_path, file_name, if_test=False):
         # H5 files have 'image' and 'label' keys
         input = file['image']
         input = im_normalize(input)
-        input = input[np.newaxis, ...]
         # Label already contains segmentation (endocardium=1, myocardium=2)
         mask = file['label']
-        mask = mask[np.newaxis, ...]
     else:
         # MAT files have 'im', 'endo_seg', 'myo_seg' keys
         file = loadmat(file_path)
         input = file['im']
         input = im_normalize(input)
-        input = input[np.newaxis, ...]
         # Construct mask from separate segmentations
         mask = np.zeros_like(file['myo_seg'])
         mask[file['myo_seg']>0.5] = 2  # label myocardium as 2
         mask[file['endo_seg']>0.5] = 1  # label endocardium as 1
-        mask = mask[np.newaxis, ...]
+    
+    # Crop to 128x128 around myocardium centroid (following ACDC paper)
+    input, mask = crop_to_centroid(input, mask, crop_size=128)
+    
+    input = input[np.newaxis, ...]
+    mask = mask[np.newaxis, ...]
    
     label = 1
     label = np.array(label)
@@ -119,6 +228,9 @@ def load_data_mri_2d(data_path, file_name, if_test=False):
         label = np.zeros_like(file['myo_seg'])
         label[file['myo_seg']>0.5] = 2  # label myocardium as 2
         label[file['endo_seg']>0.5] = 1  # label endocardium as 1
+    
+    # Crop to 128x128 around myocardium centroid (following ACDC paper)
+    input, label = crop_to_centroid(input, label, crop_size=128)
    
     input = input[np.newaxis, ...]
     label = label[np.newaxis, ...] # required for train_patch

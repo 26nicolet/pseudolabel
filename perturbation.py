@@ -35,8 +35,8 @@ def transform_adv_prob_detach(input, mask, model, delta):
     input.requires_grad = True
     y_pred = model(input)
 
-    # print('y_pred:', y_pred.shape)
-    # print('mask:', mask.shape)
+    print('y_pred:', y_pred.shape)
+    print('mask:', mask.shape)
 
     loss = criterion(y_pred, mask)
 
@@ -61,16 +61,22 @@ def transform_adv_prob_detach(input, mask, model, delta):
 def transform_adversarial_batch(inputs, masks, model, delta, num_classes=3):
     # Get the batch size
     B = masks.shape[0]
+    print(f"Unique values in mask: {torch.unique(masks)}")
+
+    # map RV to background to maintain 3 classes (background, LV, MYO)
+    masks_clean = masks.long().squeeze(1)
+    masks_clean[masks_clean >= num_classes] = 0
     
     # Determine the indices for the half batch to augment
     indices_to_augment = random.sample(range(B), B // 2)
     
-    augmented_masks = nn.functional.one_hot(masks.long().squeeze(1), num_classes).permute(0, 3, 1, 2).float()
+    augmented_masks = nn.functional.one_hot(masks_clean, num_classes).permute(0, 3, 1, 2).float()
 
     # for idx in range(B):
     for idx in indices_to_augment:
         # if transform_type == 'adv':
         # print(inputs[idx].unsqueeze(0).shape, masks[idx].unsqueeze(0).shape)
-        augmented_masks[idx] = transform_adv_prob_detach(inputs[idx].unsqueeze(0), masks[idx].unsqueeze(0), model, delta)
+        mask_input = masks_clean[idx].unsqueeze(0).unsqueeze(0)
+        augmented_masks[idx] = transform_adv_prob_detach(inputs[idx].unsqueeze(0), mask_input, model, delta)
 
     return augmented_masks

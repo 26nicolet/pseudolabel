@@ -6,7 +6,7 @@ from .segmentation import Unet3DSeg
 from .energy import ShapeEnergyModel
 
 
-class TemplateModel(object):
+class TemplateModel(nn.Module):
     '''
     Unified interface for segmentation and energy models
 
@@ -33,6 +33,7 @@ class TemplateModel(object):
                  patch_size=16,
                  device=torch.device('cuda')):
 
+        super(TemplateModel, self).__init__()
         self.model_type = model_type
         self.device = device
         
@@ -89,17 +90,19 @@ class TemplateModel(object):
         '''
         return self.model.named_parameters()
 
-    def train(self):
+    def train(self, mode=True):
         '''
         Sets model to training mode
         '''
-        self.model.train()
+        super(TemplateModel, self).train(mode)
+        return self
 
     def eval(self):
         '''
         Sets model to evaluation mode
         '''
-        self.model.eval()
+        super(TemplateModel, self).eval()
+        return self
 
     def to(self, device):
         '''
@@ -110,7 +113,8 @@ class TemplateModel(object):
                 device to use
         '''
         self.device = device
-        self.model.to(device)
+        super(TemplateModel, self).to(device)
+        return self
 
     def data_parallel(self):
         '''
@@ -143,6 +147,8 @@ class TemplateModel(object):
         elif self.model_type == 'energy':
             self.model = ShapeEnergyModel.load(path, device)
         self.device = device
+        # Ensure the loaded model is on the correct device
+        self.to(device)
         
     def state_dict(self):
         '''

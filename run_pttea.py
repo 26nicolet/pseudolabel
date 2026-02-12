@@ -12,8 +12,7 @@ import time
 
 import copy
 
-from models.segmentation import Unet3DSeg
-from models.energy import ShapeEnergyModel
+from models.template_models import TemplateModel
 from dataset import MRI_2D_Dataset, GMSCDataset, ChestXrayDataset
 
 # parse the arguments
@@ -39,6 +38,7 @@ parser.add_argument('--model_type', type=str, default='unet', help='type of mode
 args = parser.parse_args()
 
 assert args.dataset in [
+                        'ACDC_small',
                         'ACDC',
                         'MnM',
                         'LVQuant',
@@ -57,11 +57,13 @@ assert args.model_type in ['unet']
 print(os.listdir('../../'))
 
 
-test_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'test/*.mat'))
+test_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'test/*.h5'))
+if len(test_files) == 0:
+    test_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'test/*.mat'))
 
 assert len(test_files) > 0, 'Could not find any testing data.'
 
-if args.dataset == 'ACDC' or args.dataset == 'MnM' or args.dataset == 'LVQuant' or args.dataset == 'MyoPS':
+if args.dataset == 'ACDC_small' or args.dataset == 'ACDC' or args.dataset == 'MnM' or args.dataset == 'LVQuant' or args.dataset == 'MyoPS':
     # test_set = MRI_2D_Dataset_Classifier(os.path.join('../../Dataset/', args.dataset, 'test'), if_test=True)
     test_set = MRI_2D_Dataset(os.path.join('../../Dataset/', args.dataset, 'test'), if_test=True)
 if args.dataset == 'gmsc_site1' or args.dataset == 'gmsc_site2' or args.dataset == 'gmsc_site3' or args.dataset == 'gmsc_site4' or args.dataset == 'gmsc_site2_all' or args.dataset == 'gmsc_site2_split1':
@@ -99,7 +101,13 @@ device = 'cuda'
 torch.backends.cudnn.deterministic = True
 
 if args.model_type == 'unet':
-    model_seg = Unet3DSeg(numclasses=args.numclasses, inshape=inshape, src_feats=infeats).load(args.model_seg_dir, device)
+    model_seg = TemplateModel(
+        model_type='segmentation',
+        inshape=inshape,
+        num_classes=args.numclasses,
+        device=device
+    )
+    model_seg.load(args.model_seg_dir, device)
 
 model_seg.to(device)
 model_seg.eval()
@@ -113,9 +121,24 @@ sigmoid_fn = nn.Sigmoid()
 softmax_fn = nn.Softmax(dim=1)
 
 # load the energy model
-model = ShapeEnergyModel(inshape=inshape, num_classes=args.numclasses, patch_size=args.n_blocks).load(model_energy_dir, device)
+# Create a dummy model that will be replaced by load()
+model = TemplateModel(
+    model_type='energy',
+    inshape=inshape,
+    num_classes=args.numclasses,
+    patch_size=args.n_blocks,  # Initial value, will be replaced by load()
+    device=device
+)
+model.load(model_energy_dir, device)
 model.to(device)
 model.eval()
+
+# Update n_blocks to match the loaded model's actual patch_size from config
+if hasattr(model.model, 'config') and 'patch_size' in model.model.config:
+    args.n_blocks = model.model.config['patch_size']
+    print(f'Using patch_size from loaded energy model: {args.n_blocks}')
+else:
+    print(f'Using default patch_size: {args.n_blocks}')
 
 print(model)
 
