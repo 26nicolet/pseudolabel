@@ -160,42 +160,152 @@ def remap_mnm(label):
 # ──────────────────────────────────────────────────────────────────────
 
 def eval_acdc(model, data_path, device, crop_size=256, num_classes=3):
-    """Evaluate on ACDC h5 test data (3D volumes processed slice-by-slice)."""
+    """
+    Evaluate on ACDC.
+    Supports either:
+            0) Preprocessed .mat files with keys im/endo_seg/myo_seg
+      1) Preprocessed .h5 files with keys image/label
+      2) Raw patient folders (training/testing) with frameXX and frameXX_gt NIfTI files
+    """
     import h5py
-
-    files = sorted([f for f in os.listdir(data_path) if f.endswith('.h5')])
-    assert len(files) > 0, f"No .h5 files found in {data_path}"
-    print(f"  Found {len(files)} h5 files")
+    import nibabel as nib
 
     all_dice, all_iou, all_asd = [], [], []
 
-    with torch.no_grad():
-        for fname in tqdm(files, desc='ACDC'):
-            with h5py.File(os.path.join(data_path, fname), 'r') as f:
-                image = f['image'][:]
-                label = f['label'][:]
+    mat_files = sorted([f for f in os.listdir(data_path) if f.endswith('.mat')])
+    if len(mat_files) > 0:
+        print(f"  Found {len(mat_files)} mat files")
+        with torch.no_grad():
+            for fname in tqdm(mat_files, desc='ACDC'):
+                mat = loadmat(os.path.join(data_path, fname))
+                if 'im' not in mat or 'endo_seg' not in mat or 'myo_seg' not in mat:
+                    continue
 
-            # Handle 3D volumes
-            if image.ndim == 2:
-                image = image[np.newaxis]
-                label = label[np.newaxis]
+                img_s = im_normalize(mat['im'].astype(float))
+                gt_s = np.zeros_like(mat['myo_seg'], dtype=int)
+                gt_s[mat['myo_seg'] > 0.5] = 2
+                gt_s[mat['endo_seg'] > 0.5] = 1
 
-            for s in range(image.shape[0]):
-                img_s = im_normalize(image[s])
-                lbl_s = remap_acdc(label[s].astype(int))
+                if np.any(gt_s == 2):
+                    crop_center = find_crop_center(gt_s, class_id=2)
+                else:
+                    crop_center = (gt_s.shape[0] // 2, gt_s.shape[1] // 2)
 
-                # Find crop center from myocardium
-                center = find_crop_center(lbl_s, class_id=2)
+                img_c, gt_c = center_crop(img_s, crop_size, label=gt_s, center=crop_center)
 
-                img_c, lbl_c = center_crop(img_s, crop_size, label=lbl_s, center=center)
-
-                # Forward
                 x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
                 pred = model(x).argmax(dim=1).cpu().numpy()[0]
 
-                all_dice.append(compute_dice(pred, lbl_c, num_classes))
-                all_iou.append(compute_iou(pred, lbl_c, num_classes))
-                all_asd.append(compute_asd(pred, lbl_c, num_classes))
+                all_dice.append(compute_dice(pred, gt_c, num_classes))
+                all_iou.append(compute_iou(pred, gt_c, num_classes))
+                all_asd.append(compute_asd(pred, gt_c, num_classes))
+
+        return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+
+    h5_files = sorted([f for f in os.listdir(data_path) if f.endswith('.h5')])
+    if len(h5_files) > 0:
+        print(f"  Found {len(h5_files)} h5 files")
+        with torch.no_grad():
+            for fname in tqdm(h5_files, desc='ACDC'):
+                with h5py.File(os.path.join(data_path, fname), 'r') as f:
+                    image = f['image'][:]
+                    label = f['label'][:]
+
+                if image.ndim == 2:
+                    image = image[np.newaxis]
+                    label = label[np.newaxis]
+
+                for s in range(image.shape[0]):
+                    img_s = im_normalize(image[s])
+                    lbl_s = remap_acdc(label[s].astype(int))
+                    center = find_crop_center(lbl_s, class_id=2)
+                    img_c, lbl_c = center_crop(img_s, crop_size, label=lbl_s, center=center)
+
+                    x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
+                    pred = model(x).argmax(dim=1).cpu().numpy()[0]
+
+                    all_dice.append(compute_dice(pred, lbl_c, num_classes))
+                    all_iou.append(compute_iou(pred, lbl_c, num_classes))
+                    all_asd.append(compute_asd(pred, lbl_c, num_classes))
+
+        return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+
+    patient_dirs = sorted([
+        p for p in os.listdir(data_path)
+        if os.path.isdir(os.path.join(data_path, p)) and p.startswith('patient')
+    ])
+    assert len(patient_dirs) > 0, f"No .h5 files or patient folders found in {data_path}"
+    print(f"  Found {len(patient_dirs)} patient folders")
+
+    def _parse_info_cfg(path):
+        info = {}
+        with open(path, 'r', encoding='utf-8') as f:
+            for line in f:
+                line = line.strip()
+                if ':' not in line:
+                    continue
+                k, v = line.split(':', 1)
+                info[k.strip()] = v.strip()
+        return info
+
+    with torch.no_grad():
+        for patient in tqdm(patient_dirs, desc='ACDC'):
+            pdir = os.path.join(data_path, patient)
+            info_path = os.path.join(pdir, 'Info.cfg')
+            if not os.path.exists(info_path):
+                continue
+
+            info = _parse_info_cfg(info_path)
+            if 'ED' not in info or 'ES' not in info:
+                continue
+
+            ed_frame = int(info['ED'])
+            es_frame = int(info['ES'])
+
+            ed_img_path = os.path.join(pdir, f'{patient}_frame{ed_frame:02d}.nii.gz')
+            es_img_path = os.path.join(pdir, f'{patient}_frame{es_frame:02d}.nii.gz')
+            ed_gt_path = os.path.join(pdir, f'{patient}_frame{ed_frame:02d}_gt.nii.gz')
+            es_gt_path = os.path.join(pdir, f'{patient}_frame{es_frame:02d}_gt.nii.gz')
+
+            if not all(os.path.exists(p) for p in [ed_img_path, es_img_path, ed_gt_path, es_gt_path]):
+                continue
+
+            ed_img_nii = nib.load(ed_img_path)
+            es_img_nii = nib.load(es_img_path)
+            ed_gt_nii = nib.load(ed_gt_path)
+            es_gt_nii = nib.load(es_gt_path)
+
+            ed_img = ed_img_nii.get_fdata()
+            es_img = es_img_nii.get_fdata()
+            ed_gt = ed_gt_nii.get_fdata().astype(int)
+            es_gt = es_gt_nii.get_fdata().astype(int)
+            pixdim = np.array(ed_img_nii.header.get_zooms()[:2], dtype=float)
+
+            for s in range(ed_img.shape[2]):
+                ed_img_r, ed_gt_r = resample_slice(ed_img[:, :, s], pixdim, label=ed_gt[:, :, s])
+                es_img_r, es_gt_r = resample_slice(es_img[:, :, s], pixdim, label=es_gt[:, :, s])
+
+                ed_gt_r = remap_acdc(ed_gt_r)
+                es_gt_r = remap_acdc(es_gt_r)
+
+                if np.any(ed_gt_r == 2):
+                    crop_center = find_crop_center(ed_gt_r, class_id=2)
+                else:
+                    crop_center = (ed_gt_r.shape[0] // 2, ed_gt_r.shape[1] // 2)
+
+                for img_r, gt_r in [(ed_img_r, ed_gt_r), (es_img_r, es_gt_r)]:
+                    if np.sum(gt_r > 0) == 0:
+                        continue
+
+                    img_r = im_normalize(img_r)
+                    img_c, gt_c = center_crop(img_r, crop_size, label=gt_r, center=crop_center)
+
+                    x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
+                    pred = model(x).argmax(dim=1).cpu().numpy()[0]
+
+                    all_dice.append(compute_dice(pred, gt_c, num_classes))
+                    all_iou.append(compute_iou(pred, gt_c, num_classes))
+                    all_asd.append(compute_asd(pred, gt_c, num_classes))
 
     return np.array(all_dice), np.array(all_iou), np.array(all_asd)
 
@@ -377,6 +487,15 @@ CLASS_NAMES = ['Background', 'Endo/LV', 'Myocardium']
 
 def print_metrics(dataset_name, all_dice, all_iou, all_asd):
     """Print a nicely formatted table of per-class and overall metrics."""
+    if len(all_dice) == 0:
+        print(f"\n{'=' * 60}")
+        print(f"  {dataset_name} EVALUATION RESULTS")
+        print(f"{'=' * 60}")
+        print("  Total slices evaluated: 0")
+        print("  No labeled slices found; metrics not computed.")
+        print(f"{'=' * 60}\n")
+        return None, None, None
+
     mean_dice = np.mean(all_dice, axis=0)
     mean_iou = np.mean(all_iou, axis=0)
     mean_asd = np.nanmean(all_asd, axis=0)
@@ -422,6 +541,7 @@ def save_predictions(output_dir, dataset_name, predictions):
 
 # Default relative data paths
 DATASET_DEFAULTS = {
+    'ACDC':    '../../Dataset/ACDC/testing',
     'MnM':     '../../Dataset/MnM/Testing',
     'LVQuant': '../../Dataset/LVQuant/train',
 }
@@ -429,7 +549,7 @@ DATASET_DEFAULTS = {
 def main():
     parser = argparse.ArgumentParser(description='Unified segmentation evaluation')
     parser.add_argument('--dataset', required=True,
-                        choices=['MnM', 'LVQuant'],
+                        choices=['ACDC', 'MnM', 'LVQuant'],
                         help='Dataset to evaluate on')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Override default data path')
@@ -447,6 +567,8 @@ def main():
 
     if args.data_path is None:
         args.data_path = DATASET_DEFAULTS[args.dataset]
+        if args.dataset == 'ACDC' and args.split:
+            args.data_path = f'../../Dataset/ACDC/{"training" if args.split == "train" else "testing"}'
         # Handle split override for LVQuant
         if args.dataset == 'LVQuant' and args.split:
             args.data_path = f'../../Dataset/LVQuant/{args.split}'
@@ -463,7 +585,12 @@ def main():
 
     print(f"\nEvaluating on {args.dataset}...")
 
-    if args.dataset == 'MnM':
+    if args.dataset == 'ACDC':
+        dice, iou, asd = eval_acdc(model, args.data_path, device, args.crop_size, args.num_classes)
+        print_metrics('ACDC', dice, iou, asd)
+        save_metrics(args.output_dir, 'ACDC', dice, iou, asd)
+
+    elif args.dataset == 'MnM':
         dice, iou, asd = eval_mnm(model, args.data_path, device, args.crop_size, args.num_classes)
         print_metrics('MnM', dice, iou, asd)
         save_metrics(args.output_dir, 'MnM', dice, iou, asd)

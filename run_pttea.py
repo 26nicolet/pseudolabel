@@ -5,6 +5,7 @@ import time
 import numpy as np
 import torch
 import glob
+import re
 from torch.utils.data import DataLoader
 from scipy.io import loadmat, savemat
 import torch.nn as nn
@@ -34,6 +35,11 @@ parser.add_argument('--lr', default=1e-2, type=float, help='learning rate')
 
 # seg model parameters
 parser.add_argument('--model_type', type=str, default='unet', help='type of model to train (default: unet)')
+parser.add_argument('--use_pseudolabel', action='store_true', help='use previous-frame pseudolabel as extra input channel')
+parser.add_argument('--pseudolabel_mode', type=str, default='prev', choices=['prev', 'best'],
+                    help='prev: use previous prediction, best: keep lowest-energy prediction in sequence')
+parser.add_argument('--pseudolabel_reset', type=str, default='case', choices=['case', 'none'],
+                    help='when to reset pseudolabel state')
 
 args = parser.parse_args()
 
@@ -71,7 +77,13 @@ if args.dataset == 'gmsc_site1' or args.dataset == 'gmsc_site2' or args.dataset 
 if args.dataset == 'chn' or args.dataset == 'mcu' or args.dataset == 'jsrt':
     test_set = ChestXrayDataset(os.path.join('../../Dataset/', args.dataset, 'test'), if_test=True)
 
-test_data_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=True)
+if hasattr(test_set, 'file_names'):
+    test_set.file_names = sorted(test_set.file_names)
+
+if args.use_pseudolabel and args.batch_size != 1:
+    raise ValueError('When --use_pseudolabel is enabled, --batch_size must be 1 to preserve frame order.')
+
+test_data_loader = DataLoader(test_set, batch_size=args.batch_size, shuffle=False)
 
 print('Number of files for testing:', len(test_data_loader.dataset))
 
@@ -170,7 +182,25 @@ for name, param in model_seg.named_parameters():
 test_set = DataLoader(test_set, batch_size=args.batch_size, shuffle=True)
 
 
+def extract_case_id(filename):
+    stem = os.path.splitext(os.path.basename(filename))[0]
+    stem = stem.replace('.nii', '')
+    if '_slice_' in stem:
+        return stem.split('_slice_')[0]
+    if '_frame' in stem:
+        return stem.split('_frame')[0]
+    m = re.match(r'(.+?)_(\d+)$', stem)
+    if m:
+        return m.group(1)
+    return stem
+
+
 start_time = time.time()
+prev_label_channel = None
+best_label_channel = None
+best_energy = None
+current_case = None
+
 for batch in test_data_loader:
 
     # ----------------- reset the model after each batch -----------------
@@ -192,6 +222,14 @@ for batch in test_data_loader:
     inputs_test = inputs_test.float()
     masks_test = masks_test.float()
 
+    batch_case = extract_case_id(file_name[0]) if len(file_name) > 0 else None
+    if args.use_pseudolabel and args.pseudolabel_reset == 'case':
+        if current_case != batch_case:
+            prev_label_channel = None
+            best_label_channel = None
+            best_energy = None
+            current_case = batch_case
+
     n_sample = inputs_test.size(0)
 
     # define the target label
@@ -203,7 +241,17 @@ for batch in test_data_loader:
 
         optimizer.zero_grad()
 
-        y_preds = model_seg(inputs_test)
+        if args.use_pseudolabel:
+            if prev_label_channel is None:
+                pseudo_channel = torch.zeros((n_sample, 1, inputs_test.shape[2], inputs_test.shape[3]),
+                                            device=device, dtype=inputs_test.dtype)
+            else:
+                pseudo_channel = prev_label_channel
+            seg_input = torch.cat([inputs_test, pseudo_channel], dim=1)
+        else:
+            seg_input = inputs_test
+
+        y_preds = model_seg(seg_input)
         y_preds_prob = softmax_fn(y_preds)
         y_preds_prob = y_preds_prob.float()
 
@@ -241,6 +289,19 @@ for batch in test_data_loader:
 
 
     # save the results
+    pred_cls = y_preds_prob.argmax(dim=1).detach().float()
+    pred_channel = (pred_cls / max(args.numclasses - 1, 1)).unsqueeze(1)
+    pred_energy = sigmoid_fn(model(y_preds_prob)).mean().item()
+
+    if args.use_pseudolabel:
+        if args.pseudolabel_mode == 'prev':
+            prev_label_channel = pred_channel
+        else:
+            if (best_energy is None) or (pred_energy < best_energy):
+                best_energy = pred_energy
+                best_label_channel = pred_channel
+            prev_label_channel = best_label_channel
+
     for idx in range(n_sample):
         save_file = {'im': inputs_test.cpu().detach().numpy()[idx,0], 
                      'label': masks_test.cpu().detach().numpy()[idx, 0].astype(np.uint8), 
