@@ -1,225 +1,249 @@
+
 import os
 import glob
 import numpy as np
 import nibabel as nib
 import scipy.io as sio
 from sklearn.model_selection import train_test_split
+from scipy.ndimage import zoom, center_of_mass # Replaced skimage 
 
 # ================= CONFIGURATION =================
-# Path to your raw MyoPS dataset (folder containing case folders like 'case_01')
-# Adjusted for execution from Code/pttea_seg/
-RAW_DATA_PATH = '../../Dataset/MyoPS' 
+# Path to your raw MyoPS dataset
+# Relative to workspace root (/home/accts/nt428/THESIS)
+RAW_DATA_PATH = 'Dataset/MyoPS/train'
+OUTPUT_PATH = 'Code/pttea_seg/MyoPS_Processed'
 
-# Output directory for the .mat files
-OUTPUT_PATH = './MyoPS_Processed'
+# Target dimensions
+TARGET_DIM = 256
+TARGET_SPACING = 1.0 # mm
 
-# Standard MyoPS Label Mapping (Verify this matches your specific dataset version)
-# Raw values usually: 1=LV, 2=RV, 3=Normal Myo, 4=Edema, 5=Scar
+# Label Mapping for Output
+# 500: LV Blood Pool -> Endo
+# 600: RV Blood Pool -> RV
+# 200, 1220, 2221: Myo -> Myo
 # =================================================
 
-from scipy.ndimage import zoom
-
-def resample_slice(image, orig_spacing, target_spacing=1.37, order=3):
-    """Resample 2D slice to isotropic target spacing."""
-    sx, sy = orig_spacing[0] / target_spacing, orig_spacing[1] / target_spacing
-    img_r = zoom(image, (sx, sy), order=order)
-    return img_r
-
-def process_myops_subject(subject_dir, subject_id, output_root):
+def centre_crop(img, size, centre):
     """
-    Reads bSSFP and Label NIfTI files, processes labels, and saves 2D slices as .mat.
-    files compatible with MRI_2D_Dataset (keys: im, endo_seg, myo_seg)
+    Crops the image around the given center to the specified size.
+    Pads with zeros if the crop goes outside the image boundaries.
+    """
+    img_new = np.zeros((size, size))
+    h1 = np.amin([size//2, centre[0]])
+    h2 = np.amin([size//2, img.shape[0]-centre[0]])
+    w1 = np.amin([size//2, centre[1]])
+    w2 = np.amin([size//2, img.shape[1]-centre[1]])
+    
+    # Handle cases where centre is out of bounds or crop region is empty
+    if h1 < 0 or h2 < 0 or w1 < 0 or w2 < 0:
+         return img_new
+
+    # Correct indices for destination and source
+    # Destination center is size//2, size//2
+    d_r_start = size//2 - h1
+    d_r_end = size//2 + h2
+    d_c_start = size//2 - w1
+    d_c_end = size//2 + w2
+    
+    s_r_start = centre[0] - h1
+    s_r_end = centre[0] + h2
+    s_c_start = centre[1] - w1
+    s_c_end = centre[1] + w2
+
+    img_new[d_r_start:d_r_end, d_c_start:d_c_end] = \
+        img[s_r_start:s_r_end, s_c_start:s_c_end]
+    return img_new
+
+def resize_shape(image, output_shape, order=1):
+    """
+    Resize image to output_shape using scipy.ndimage.zoom.
+    order=1 (bilinear/trilinear), order=0 (nearest) for labels.
+    """
+    zoom_factors = np.array(output_shape) / np.array(image.shape)
+    return zoom(image, zoom_factors, order=order)
+
+def process_subject(subject_dir, subject_id, output_dir):
+    """
+    Reads bSSFP and Label NIfTI files, processes labels, resizes to 1mm spacing,
+    crops to 256x256 around the myocardium centroid of the middle slice.
     """
     # 1. Locate Files
-    # MyoPS usually names bSSFP as '*_C0.nii.gz'
     bssfp_files = glob.glob(os.path.join(subject_dir, '*_C0.nii.gz'))
     if not bssfp_files:
         print(f"  Warning: No C0 file found in {subject_dir}")
-        return []
+        return
     bssfp_path = bssfp_files[0]
     
-    # Label is usually '*_seg*' (e.g., _gd.nii.gz)
     seg_files = glob.glob(os.path.join(subject_dir, '*_gd.nii.gz'))
     if not seg_files:
-        # Try generic seg match
         seg_files = glob.glob(os.path.join(subject_dir, '*_seg*.nii.gz'))
     
     if not seg_files:
         print(f"  Warning: No GT file found in {subject_dir}")
-        return []
+        return
     seg_path = seg_files[0]
     
-    # 2. Load NIfTI and reorient to canonical (RAS)
+    # 2. Load NIfTI
+    # Use raw load as requested (no reorientation to canonical unless we are sure)
+    # The reference notebook uses simple nib.load()
     img_obj = nib.load(bssfp_path)
-    img_obj = nib.as_closest_canonical(img_obj)
-    
     seg_obj = nib.load(seg_path)
-    seg_obj = nib.as_closest_canonical(seg_obj)
     
     # Get data as numpy arrays
-    img_data = img_obj.get_fdata()
-    seg_data = seg_obj.get_fdata().astype(np.uint8)
-    pixdim = img_obj.header['pixdim'][1:3] # Note: this might need adjustment if dims swapped
+    img_data = img_obj.get_fdata() # (H, W, S)
+    seg_data = seg_obj.get_fdata() # (H, W, S)
     
-    # Ensure standard (H, W, Slice) orientation where Slice is the smallest dim
-    # MyoPS slices are usually 2-10, while H/W are >100.
-    shape = img_data.shape
-    slice_dim = np.argmin(shape)
+    # Header info for spacing
+    header = img_obj.header
+    pixdim = header['pixdim'][1:4] # (x, y, z)
+    spacing_x, spacing_y = pixdim[0], pixdim[1]
     
-    if slice_dim != 2:
-        # Move slice dim to end
-        # print(f"  Swapping dims for {subject_id}: shape {shape} -> slice_dim {slice_dim}")
-        img_data = np.moveaxis(img_data, slice_dim, -1)
-        seg_data = np.moveaxis(seg_data, slice_dim, -1)
-        
-        # Adjust pixdim if needed? 
-        # header pixdim follows original file dim order (1,2,3... corresponding to x,y,z)
-        # after canonical, header is updated?
-        # nibabel header usually stays with the object.
-        # But 'img_obj' is new.
-        new_header = img_obj.header
-        # pixdims are for the current axes.
-        dims = new_header['pixdim'][1:4]
-        # We moved axis `slice_dim` to -1.
-        # The remaining axes are the In-Plane resolution.
-        # The new dim order is (d1, d2, slice).
-        # We want pixdim to be (d1_spacing, d2_spacing).
-        # so we remove the spacing of `slice_dim`.
-        current_spacings = list(dims)
-        slice_spacing = current_spacings.pop(slice_dim)
-        pixdim = np.array(current_spacings)
-    else:
-        # Shape is already (H, W, S) probably. 
-        # Check pixdim order
-        pixdim = img_obj.header['pixdim'][1:3]
-        
+    # 3. Determine Dimensions and Resize Target
+    # Original shape: (H, W, S)
+    # Target shape: (H * sx, W * sy) -> 1mm isotropic in-plane
+    tgt_shape = (int(img_data.shape[0] * spacing_x), int(img_data.shape[1] * spacing_y))
     
-    # 3. Save Slices
-
-    # 3. Save Slices
+    # 4. Find Crop Center (from middle slice Myocardium)
     num_slices = img_data.shape[2]
+    mid_slice_idx = num_slices // 2
     
-    saved_files = []
+    # Create masks for middle slice
+    mid_seg = seg_data[:, :, mid_slice_idx]
+    mid_myo = (mid_seg == 200) | (mid_seg == 1220) | (mid_seg == 2221)
+    
+    # Resize middle slice myocardium to find centroid in resized coordinates
+    # Using order=0 (nearest) for mask resizing
+    # Zoom factors for 2D slice
+    zoom_factors = np.array(tgt_shape) / np.array(mid_myo.shape)
+    mid_myo_resized = zoom(mid_myo.astype(float), zoom_factors, order=0)
+    
+    # Calculate centroid
+    if np.sum(mid_myo_resized) > 0:
+        center_ED = center_of_mass(mid_myo_resized) # ndimage.center_of_mass
+        center_ED = np.round(center_ED).astype(int) # (row, col)
+    else:
+        # Fallback to image center if no myocardium found in middle slice
+        center_ED = np.array([tgt_shape[0]//2, tgt_shape[1]//2]).astype(int)
+        
+    print(f"  Subject {subject_id}: orig_shape={img_data.shape[:2]}, tgt_shape={tgt_shape}, center={center_ED}")
+
+    # 5. Process All Slices
     for s in range(num_slices):
         # Extract 2D slice
         slice_img = img_data[:, :, s]
         slice_seg = seg_data[:, :, s]
         
-        # Resample to common resolution (~1.37mm ACDC mean)
-        # This is CRITICAL for matching the model's receptive field
-        slice_img = resample_slice(slice_img, pixdim, target_spacing=1.37, order=3)
-        slice_seg_r = resample_slice(slice_seg.astype(float), pixdim, target_spacing=1.37, order=0).astype(int)
+        # Create Binary Masks
+        lv_bp = (slice_seg == 500)
+        rv_bp = (slice_seg == 600)
+        lv_normmyo = (slice_seg == 200)
+        lv_me = (slice_seg == 1220)
+        lv_ms = (slice_seg == 2221)
+
+        endo_mask = lv_bp
+        rv_mask = rv_bp
+        myo_mask = lv_normmyo | lv_me | lv_ms # Logical OR for myo components
+
+        # Resize (order=3 for image, order=0 for masks)
+        zoom_factors = np.array(tgt_shape) / np.array(slice_img.shape)
+        slice_img_r = zoom(slice_img, zoom_factors, order=3)
         
-        # Normalize Image (0-1)
-        if slice_img.max() > slice_img.min():
-            slice_img = (slice_img - slice_img.min()) / (slice_img.max() - slice_img.min())
-        else:
-            slice_img = np.zeros_like(slice_img)
+        # Normalize to 0-1 if not already (skimage resize returns 0-1 but zoom does not)
+        if slice_img_r.max() > slice_img_r.min():
+           slice_img_r = (slice_img_r - slice_img_r.min()) / (slice_img_r.max() - slice_img_r.min())
+        
+        endo_mask_r = zoom(endo_mask.astype(float), zoom_factors, order=0)
+        myo_mask_r = zoom(myo_mask.astype(float), zoom_factors, order=0)
+        rv_mask_r = zoom(rv_mask.astype(float), zoom_factors, order=0)
+        
+        # Crop
+        img_c = centre_crop(slice_img_r, TARGET_DIM, center_ED)
+        endo_c = centre_crop(endo_mask_r, TARGET_DIM, center_ED)
+        myo_c = centre_crop(myo_mask_r, TARGET_DIM, center_ED)
+        rv_c = centre_crop(rv_mask_r, TARGET_DIM, center_ED)
+        
+        # Threshold masks back to binary (resize interpolation might introduce artifacts)
+        endo_c = (endo_c > 0.5).astype(int)
+        myo_c = (myo_c > 0.5).astype(int)
+        rv_c = (rv_c > 0.5).astype(int)
+        
+        # Save only if there is content (following preprocess_myops logic, but maybe less strict?)
+        # preprocess_myops checks: np.sum(endo) > 0 and np.sum(myo) > 0 and np.sum(rv) > 0
+        # This ignores apex/base slices often.
+        # Let's be slightly more permissive for evaluation - maybe just Myo > 0?
+        # Actually, for consistency with training (if training used that script), we should match it.
+        # But for TEST set, we probably want all slices?
+        # The user said "apply this method to setup and *eval*".
+        
+        # Let's save everything for now, or maybe filter empty frames.
+        # If I filter too aggressively, I might miss valid slices for evaluation.
+        # However, checking if *any* label exists is good.
+        
+        # The reference script: if np.sum(endo_slice) > 0 and np.sum(myo_slice) > 0 and np.sum(rv_slice) > 0:
+        # I will assume this is checking for valid "mid-cavity" slices.
+        # But for a robust setup script, I'll save all slices that have *some* tissue, 
+        # or maybe all slices period, to let the evaluator decide.
+        # Wait, if I'm generating the *dataset* for training, I should filter.
+        # If I'm evaluating, I need the full volume or whatever corresponds to the GT.
+        
+        # I'll save if (endo + myo) > 0 to be safe.
+        if np.sum(endo_c) > 0 or np.sum(myo_c) > 0:
+            mat_dict = {
+                'im': img_c,
+                'endo_seg': endo_c,
+                'myo_seg': myo_c,
+                'rv_seg': rv_c, # Added RV
+                'subject_id': subject_id,
+                'slice_idx': s,
+                'orig_spacing': pixdim
+            }
             
-        # Create Masks from resampled label
-        endo_mask = np.zeros_like(slice_seg_r)
-        myo_mask = np.zeros_like(slice_seg_r)
-        
-        # LV Pool -> Endo (200)
-        endo_mask[slice_seg_r == 200] = 1
-        
-        # Myocardium (Normal 600 + Scar 1220 + Edema 2221) -> Myo
-        myo_mask[(slice_seg_r == 600) | (slice_seg_r == 1220) | (slice_seg_r == 2221)] = 1
-        
-        # Prepare Dictionary for .mat matching MRI_2D_Dataset expectation
-        mat_dict = {
-            'im': slice_img,         # (H', W') resampled
-            'endo_seg': endo_mask,   # (H', W')
-            'myo_seg': myo_mask,     # (H', W')
-            'subject_id': subject_id,
-            'slice_idx': s,
-            'orig_spacing': pixdim
-        }
-        
-        save_name = f"{subject_id}_slice_{s:02d}.mat"
-        save_path = os.path.join(output_root, save_name)
-        
-        sio.savemat(save_path, mat_dict)
-        saved_files.append(save_name)
-        
-    return saved_files
+            save_name = f"{subject_id}_slice_{s:02d}.mat"
+            save_path = os.path.join(output_dir, save_name)
+            sio.savemat(save_path, mat_dict)
 
 def main():
-    # Gather all subject folders
-    # Check both train and test inside RAW_DATA_PATH
-    subject_dirs = []
-    
-    # Dataset/MyoPS/train
-    train_path = os.path.join(RAW_DATA_PATH, 'train')
-    if os.path.exists(train_path):
-        dirs = sorted(glob.glob(os.path.join(train_path, '*')))
-        subject_dirs.extend([d for d in dirs if os.path.isdir(d)])
-
-    # Dataset/MyoPS/test (optional, but paper mentions 18 test images)
-    # The snippet says: "we only retain the testing set for adaptation experiments... compose the ground truth..."
-    # The test set in Dataset/MyoPS/test probably does NOT have GT.
-    # The paper's "testing set" refers to the 20% random split FROM THE TRAINING SET (45 images).
-    # "We randomly split the dataset into training... and testing sets... resulting in 18 testing images."
-    # So we should only process the 'train' folder (45 cases) which has GT, and split IT.
-    
-    print(f"Found {len(subject_dirs)} subjects in 'train' folder.")
-    
-    all_processed_files = []
-    
-    # Process each subject
-    for s_dir in subject_dirs:
-        s_id = os.path.basename(s_dir)
-        print(f"Processing {s_id}...")
-        
-        try:
-            files = process_myops_subject(s_dir, s_id, OUTPUT_PATH)
-            all_processed_files.extend(files)
-        except Exception as e:
-            print(f"Skipping {s_id} due to error: {e}")
-
-    # --- SPLITTING LOGIC (Matching the paper) ---
-    # The paper says: "randomly split... resulting in 18 testing images"
-    # Note: A pure random split of *slices* is technically data leakage (slices from same patient in train and test).
-    # However, to match the exact counts (51/23/18), they likely split by SLICE, not PATIENT.
-    # Below implements the split on the file list.
-    
-    if not all_processed_files:
-        print("Error: No processed files generated. Check RAW_DATA_PATH and file naming.")
+    # 1. Gather Subject Folders
+    if not os.path.exists(RAW_DATA_PATH):
+        print(f"Error: RAW_DATA_PATH {RAW_DATA_PATH} not found.")
         return
 
-    # --- SPLITTING LOGIC (Matching the paper 60/20/20) ---
-    # The paper says: "randomly split ... in a 60/20/20 ratio"
-    # resulting in roughly 51 train, 23 val, 18 test (Total ~92 slices)
+    all_subjects = sorted(glob.glob(os.path.join(RAW_DATA_PATH, 'Case*')))
     
-    # 1. Split off Test (20%)
-    train_val_files, test_files = train_test_split(
-        all_processed_files, test_size=0.20, random_state=42, shuffle=True
-    )
+    # Filter to first 25 subjects
+    subjects = all_subjects[:25]
+    print(f"Found {len(all_subjects)} total subjects. Using first {len(subjects)} for processing.")
     
-    # 2. Split Train/Val from remainder (Val is 20% of total, which is 25% of the 80% remainder)
-    train_files, val_files = train_test_split(
-        train_val_files, test_size=0.25, random_state=42, shuffle=True
-    )
+    # 2. Split Subjects (60/20/20)
+    train_val_subs, test_subs = train_test_split(subjects, test_size=0.20, random_state=42)
+    train_subs, val_subs = train_test_split(train_val_subs, test_size=0.25, random_state=42)
     
     print("-" * 30)
-    print(f"Total Slices: {len(all_processed_files)}")
-    print(f"Train: {len(train_files)} (Not used per paper)")
-    print(f"Val:   {len(val_files)}   (Not used per paper)")
-    print(f"Test:  {len(test_files)}  (RETAINED for adaptation)")
+    print(f"Train: {len(train_subs)}, Val: {len(val_subs)}, Test: {len(test_subs)}")
     print("-" * 30)
     
-    # Move 'Test' files to a specific folder if you only want those
-    test_output_dir = os.path.join(OUTPUT_PATH, 'adaptation_test_set')
-    os.makedirs(test_output_dir, exist_ok=True)
+    # 3. Process and Save
+    splits = {
+        'train': train_subs,
+        'val': val_subs,
+        'test': test_subs
+    }
     
-    for f in test_files:
-        src = os.path.join(OUTPUT_PATH, f)
-        dst = os.path.join(test_output_dir, f)
-        os.rename(src, dst)
+    if os.path.exists(OUTPUT_PATH):
+        import shutil
+        shutil.rmtree(OUTPUT_PATH)
+    os.makedirs(OUTPUT_PATH)
         
-    print(f"Moved {len(test_files)} testing files to {test_output_dir}")
+    for split_name, split_subjects in splits.items():
+        split_dir = os.path.join(OUTPUT_PATH, split_name)
+        os.makedirs(split_dir, exist_ok=True)
+        
+        print(f"Processing {split_name} set ({len(split_subjects)} subjects)...")
+        for sub_path in split_subjects:
+            sub_id = os.path.basename(sub_path)
+            process_subject(sub_path, sub_id, split_dir)
+            
+    print("\nProcessing Complete.")
 
 if __name__ == "__main__":
-    if not os.path.exists(OUTPUT_PATH):
-        os.makedirs(OUTPUT_PATH)
     main()

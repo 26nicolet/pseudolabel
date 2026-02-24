@@ -1,9 +1,7 @@
 #!/usr/bin/env python3
 """
 Unified evaluation script for segmentation model across multiple datasets:
-  - ACDC:    h5 files, labels 0=BG, 1=RV, 2=Myo, 3=LV
   - MnM:     NIfTI 4D, labels 0=BG, 1=LV, 2=MYO, 3=RV
-  - MyoPS:   NIfTI 3D (C0/bSSFP), labels 0=BG, 200=LV, 500=RV, 600=Myo, 1220=scar, 2221=edema
              (only train set has ground truth; test set is inference-only)
   - LVQuant: .mat files, train split has endo/epi ground truth masks;
              test split is inference-only (no labels, saves predictions)
@@ -11,10 +9,7 @@ Unified evaluation script for segmentation model across multiple datasets:
 Model convention (3 classes): 0=Background, 1=Endo/LV, 2=Myocardium
 
 Usage:
-  python eval.py --dataset ACDC
   python eval.py --dataset MnM
-  python eval.py --dataset MyoPS          # uses train split (has labels)
-  python eval.py --dataset MyoPS --split test  # inference-only (no labels)
   python eval.py --dataset LVQuant        # uses train split (has labels)
   python eval.py --dataset LVQuant --split test  # inference-only (no labels)
 """
@@ -71,18 +66,11 @@ def compute_asd(pred, target, num_classes=3):
         p = (pred == c).astype(bool)
         t = (target == c).astype(bool)
         if (not p.any()) or (not t.any()):
-            # DEBUG: suspected empty mask issue
-            if c == 2: 
-                print(f"[DEBUG] Class {c} empty mask. Pred sum: {p.sum()}, Target sum: {t.sum()}")
             scores.append(np.nan)
             continue
         p_bnd = np.logical_xor(p, binary_erosion(p, structure=struct))
         t_bnd = np.logical_xor(t, binary_erosion(t, structure=struct))
         if (not p_bnd.any()) or (not t_bnd.any()):
-            # DEBUG: suspected empty boundary issue
-            if c == 2:
-                print(f"[DEBUG] Class {c} empty boundary. Pred sum: {p.sum()}, Target sum: {t.sum()}")
-                print(f"        Pred bnd: {p_bnd.sum()}, Target bnd: {t_bnd.sum()}")
             scores.append(np.nan)
             continue
         dt_p = distance_transform_edt(~p_bnd)   # dist to nearest pred boundary pixel
@@ -166,16 +154,6 @@ def remap_mnm(label):
     out = label.copy()
     out[label == 3] = 0   # RV → BG
     return out
-
-
-def remap_myops(label):
-    """MyoPS: 0=BG,200=LV,500=RV,600=Myo,1220=scar,2221=edema → Model: 0=BG,1=LV,2=Myo."""
-    out = np.zeros_like(label)
-    out[label == 200] = 1                       # LV blood pool → 1
-    out[(label == 600) | (label == 1220) | (label == 2221)] = 2  # Myo + scar + edema → 2
-    # RV(500) stays 0 = BG
-    return out
-
 
 # ──────────────────────────────────────────────────────────────────────
 # Per-dataset evaluation
@@ -283,52 +261,6 @@ def eval_mnm(model, data_path, device, crop_size=256, num_classes=3):
                     all_iou.append(compute_iou(pred, gt_c, num_classes))
                     all_asd.append(compute_asd(pred, gt_c, num_classes))
 
-    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
-
-
-def eval_myops(model, data_path, device, crop_size=256, num_classes=3):
-    """
-    Evaluate on MyoPS dataset using the preprocessed MRI_2D_Dataset format (.mat files).
-    Assumes data is preprocessed into 2D slices with labels (im, endo_seg, myo_seg).
-    """
-    print(f"  Loading MyoPS data from {data_path} using MRI_2D_Dataset (crop={crop_size})")
-
-    # Use if_test=True to get filenames, though we mainly need metrics here
-    dataset = MRI_2D_Dataset(data_path, if_test=True, crop_size=crop_size)
-    
-    if len(dataset) == 0:
-        print("  Warning: No files found in dataset path.")
-        return np.array([]), np.array([]), np.array([])
-
-    loader = DataLoader(dataset, batch_size=1, shuffle=False)
-        
-    all_dice, all_iou, all_asd = [], [], []
-    
-    model.eval()
-    with torch.no_grad():
-        for batch in tqdm(loader, desc='MyoPS (MRI_2D)'):
-            # unpack
-            if len(batch) == 3:
-                img, label, fname = batch
-            else:
-                img, label = batch
-                
-            img = img.float().to(device)
-            # MRI_2D_Dataset returns label as (1, H, W) -> DataLoader (B, 1, H, W)
-            # Squeeze to get (H, W) for metric calculation (batch_size=1)
-            label_np = label.squeeze().numpy() 
-            
-            # Predict
-            output = model(img)
-            pred = output.argmax(dim=1).cpu().numpy()[0] # (H, W)
-            
-            # Label
-            gt = label_np
-            
-            all_dice.append(compute_dice(pred, gt, num_classes))
-            all_iou.append(compute_iou(pred, gt, num_classes))
-            all_asd.append(compute_asd(pred, gt, num_classes))
-            
     return np.array(all_dice), np.array(all_iou), np.array(all_asd)
 
 
@@ -490,21 +422,19 @@ def save_predictions(output_dir, dataset_name, predictions):
 
 # Default relative data paths
 DATASET_DEFAULTS = {
-    'ACDC':    '../../Dataset/ACDC/test',
     'MnM':     '../../Dataset/MnM/Testing',
-    'MyoPS':   '/home/accts/nt428/THESIS/Code/pttea_seg/MyoPS_Processed/adaptation_test_set',   # processed .mat files
     'LVQuant': '../../Dataset/LVQuant/train',
 }
 
 def main():
     parser = argparse.ArgumentParser(description='Unified segmentation evaluation')
     parser.add_argument('--dataset', required=True,
-                        choices=['ACDC', 'MnM', 'MyoPS', 'LVQuant'],
+                        choices=['MnM', 'LVQuant'],
                         help='Dataset to evaluate on')
     parser.add_argument('--data_path', type=str, default=None,
                         help='Override default data path')
     parser.add_argument('--split', type=str, default=None, choices=['train', 'test'],
-                        help='Data split (only needed for MyoPS: train=eval, test=infer)')
+                        help='Data split')
     parser.add_argument('--checkpoint', type=str,
                         default='checkpoints/unet_acdc_seg.pt',
                         help='Path to model checkpoint')
@@ -517,10 +447,8 @@ def main():
 
     if args.data_path is None:
         args.data_path = DATASET_DEFAULTS[args.dataset]
-        # Handle split override for MyoPS and LVQuant
-        if args.dataset == 'MyoPS' and args.split:
-            args.data_path = f'../../Dataset/MyoPS/{args.split}'
-        elif args.dataset == 'LVQuant' and args.split:
+        # Handle split override for LVQuant
+        if args.dataset == 'LVQuant' and args.split:
             args.data_path = f'../../Dataset/LVQuant/{args.split}'
     print(f"Data path: {os.path.abspath(args.data_path)}")
 
@@ -535,26 +463,10 @@ def main():
 
     print(f"\nEvaluating on {args.dataset}...")
 
-    if args.dataset == 'ACDC':
-        dice, iou, asd = eval_acdc(model, args.data_path, device, args.crop_size, args.num_classes)
-        print_metrics('ACDC', dice, iou, asd)
-        save_metrics(args.output_dir, 'ACDC', dice, iou, asd)
-
-    elif args.dataset == 'MnM':
+    if args.dataset == 'MnM':
         dice, iou, asd = eval_mnm(model, args.data_path, device, args.crop_size, args.num_classes)
         print_metrics('MnM', dice, iou, asd)
         save_metrics(args.output_dir, 'MnM', dice, iou, asd)
-
-    elif args.dataset == 'MyoPS':
-        result = eval_myops(model, args.data_path, device, args.crop_size, args.num_classes)
-        if isinstance(result, tuple):
-            # Has GT → metrics returned
-            dice, iou, asd = result
-            print_metrics('MyoPS', dice, iou, asd)
-            save_metrics(args.output_dir, 'MyoPS', dice, iou, asd)
-        else:
-            # Inference-only → predictions dict returned
-            save_predictions(args.output_dir, 'MyoPS', result)
 
     elif args.dataset == 'LVQuant':
         result = eval_lvquant(model, args.data_path, device, args.crop_size, args.num_classes)
