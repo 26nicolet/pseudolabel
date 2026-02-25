@@ -90,6 +90,7 @@ class PseudolabelDatasetWrapper(Dataset):
                     rotate_range=[10, 10],  # ±10 degrees rotation
                     translate_range=[10, 10],  # ±10 pixels translation
                     scale_range=[0.1, 0.1],  # ±10% scale
+                    mode=['bilinear', 'nearest'],
                     padding_mode='zeros',
                     prob=0.5,
                     device=device
@@ -126,7 +127,12 @@ class PseudolabelDatasetWrapper(Dataset):
 
     def __getitem__(self, idx):
         base_idx = self.ordered_indices[idx]
-        img, label, fname = self.base_dataset[base_idx]
+        sample = self.base_dataset[base_idx]
+        if len(sample) == 3:
+            img, label, fname = sample
+        else:
+            img, label = sample
+            fname = self.base_dataset.file_names[base_idx]
 
         case_id = fname.split('_slice')[0] if '_slice' in fname else fname.split('_frame')[0]
 
@@ -145,15 +151,15 @@ class PseudolabelDatasetWrapper(Dataset):
             img_2ch[1] = self.prev_pred  # Normalized previous prediction
 
         img_2ch = torch.from_numpy(img_2ch).float()
-        label = torch.from_numpy(label).float()
+        label = torch.from_numpy(label).long()
         
         # Apply augmentation if enabled (training mode)
         if self.augment and self.augmentor is not None:
             # Augmentor expects dict-format with keys 'image', 'label'
-            data_dict = {'image': img_2ch, 'label': label}
+            data_dict = {'image': img_2ch, 'label': label.float()}
             data_dict = self.augmentor(data_dict)
             img_2ch = data_dict['image']
-            label = data_dict['label']
+            label = data_dict['label'].round().long()
 
         return img_2ch, label, fname
 
@@ -192,7 +198,8 @@ print(f'Val samples: {len(val_dataset)}')
 # Build Model (2-channel input)
 # ──────────────────────────────────────────────────────────────────────
 
-inshape = tuple(np.squeeze(train_base[0][0]).shape[1:])
+sample_img = train_base[0][0]  # (1, H, W)
+inshape = tuple(sample_img.shape[-2:])  # force 2D spatial shape
 print(f'Input shape: {inshape}')
 
 if args.checkpoint:
@@ -223,6 +230,15 @@ else:
     )
 
 model.to(device)
+
+core_model = model.model if hasattr(model, 'model') else model
+first_conv = core_model.unet_model.encoder[0][0]
+first_conv_layer = first_conv.main if hasattr(first_conv, 'main') else first_conv
+if not isinstance(first_conv_layer, nn.Conv2d):
+    raise RuntimeError(
+        f"Model initialized with {type(first_conv_layer).__name__}; expected Conv2d. inshape={inshape}"
+    )
+
 print(model)
 
 # ──────────────────────────────────────────────────────────────────────
@@ -278,8 +294,13 @@ class DiceCrossEntropyLoss(nn.Module):
         pred: logits (B, num_classes, H, W)
         target: (B, H, W) or (B, num_classes, H, W)
         """
-        if target.dim() == 4:  # One-hot encoded
-            target = target.argmax(dim=1)  # Convert to class indices
+        if target.dim() == 4:
+            if target.shape[1] == 1:
+                target = target[:, 0]  # (B, H, W) class-index map
+            elif target.shape[1] == self.num_classes:
+                target = target.argmax(dim=1)  # One-hot to class indices
+
+        target = target.long()
         
         # Compute losses
         ce = self.ce_loss(pred, target)
@@ -287,6 +308,27 @@ class DiceCrossEntropyLoss(nn.Module):
         
         # Hybrid loss
         return self.dice_weight * dice + self.ce_weight * ce
+
+
+def batch_dice_per_class(logits, target, num_classes):
+    """Compute per-class Dice over a batch using hard predictions."""
+    if target.dim() == 4 and target.shape[1] == 1:
+        target = target[:, 0]
+    elif target.dim() == 4 and target.shape[1] == num_classes:
+        target = target.argmax(dim=1)
+
+    pred = logits.argmax(dim=1)
+    dices = []
+    for c in range(num_classes):
+        p = (pred == c).float()
+        t = (target == c).float()
+        inter = (p * t).sum()
+        denom = p.sum() + t.sum()
+        if denom == 0:
+            dices.append(torch.tensor(1.0, device=logits.device))
+        else:
+            dices.append((2.0 * inter) / denom)
+    return torch.stack(dices)
 
 
 optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
@@ -305,6 +347,8 @@ for epoch in range(args.epochs):
     # ──── Training ────
     model.train()
     train_loss = 0.0
+    train_dice_sum = torch.zeros(args.numclasses, device=device)
+    train_batches = 0
 
     for batch_idx, (images, labels, fnames) in enumerate(tqdm(train_loader, desc=f'Epoch {epoch+1}/{args.epochs}')):
         images = images.to(device)
@@ -312,7 +356,7 @@ for epoch in range(args.epochs):
 
         # Forward
         logits = model(images)  # (B, num_classes, H, W)
-        loss = criterion(logits, labels.argmax(dim=1))
+        loss = criterion(logits, labels)
 
         # Backward
         optimizer.zero_grad()
@@ -321,16 +365,21 @@ for epoch in range(args.epochs):
         scheduler.step()
 
         train_loss += loss.item()
+        train_dice_sum += batch_dice_per_class(logits.detach(), labels, args.numclasses)
+        train_batches += 1
 
         # Update pseudolabel for next batch (if same case)
         for i in range(len(fnames)):
             train_dataset.update_prev_pred(logits[i:i+1])
 
     avg_train_loss = train_loss / len(train_loader)
+    avg_train_dice = (train_dice_sum / max(train_batches, 1)).detach().cpu().numpy()
 
     # ──── Validation ────
     model.eval()
     val_loss = 0.0
+    val_dice_sum = torch.zeros(args.numclasses, device=device)
+    val_batches = 0
 
     with torch.no_grad():
         for images, labels, fnames in tqdm(val_loader, desc='Validation'):
@@ -338,16 +387,21 @@ for epoch in range(args.epochs):
             labels = labels.to(device)
 
             logits = model(images)
-            loss = criterion(logits, labels.argmax(dim=1))
+            loss = criterion(logits, labels)
             val_loss += loss.item()
+            val_dice_sum += batch_dice_per_class(logits, labels, args.numclasses)
+            val_batches += 1
 
             # Update pseudolabel for next batch
             for i in range(len(fnames)):
                 val_dataset.update_prev_pred(logits[i:i+1])
 
     avg_val_loss = val_loss / len(val_loader)
+    avg_val_dice = (val_dice_sum / max(val_batches, 1)).detach().cpu().numpy()
 
     print(f"Epoch {epoch+1}: Train Loss={avg_train_loss:.4f}, Val Loss={avg_val_loss:.4f}")
+    print(f"  Train Dice (BG/LV/MYO): {avg_train_dice[0]:.4f}/{avg_train_dice[1]:.4f}/{avg_train_dice[2]:.4f} | FG Mean: {np.mean(avg_train_dice[1:]):.4f}")
+    print(f"  Val   Dice (BG/LV/MYO): {avg_val_dice[0]:.4f}/{avg_val_dice[1]:.4f}/{avg_val_dice[2]:.4f} | FG Mean: {np.mean(avg_val_dice[1:]):.4f}")
 
     # Save best model
     if avg_val_loss < best_val_loss:

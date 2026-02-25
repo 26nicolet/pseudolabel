@@ -287,7 +287,6 @@ for batch in test_data_loader:
     upsampled_mask_init = torch.where(upsampled_score_init < 0.5, 0, 1)
     y_preds_prob_mask_init = y_preds_prob_init * upsampled_mask_init
 
-
     # save the results
     pred_cls = y_preds_prob.argmax(dim=1).detach().float()
     pred_channel = (pred_cls / max(args.numclasses - 1, 1)).unsqueeze(1)
