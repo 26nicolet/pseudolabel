@@ -17,6 +17,7 @@ import argparse
 import numpy as np
 import SimpleITK as sitk
 import matplotlib.pyplot as plt
+import matplotlib.colors as mcolors
 from scipy.io import loadmat
 
 import sys
@@ -43,7 +44,33 @@ def compute_displacement_field(fixed_img_np, moving_img_np):
 
     # Shape: (H, W, 2) — displacement vectors (dy, dx) per pixel
     disp_np = sitk.GetArrayFromImage(disp_sitk)
-    return disp_np
+    return disp_np, sitk.DisplacementFieldTransform(disp_sitk), fixed
+
+
+def warp_label(label_np, transform, reference):
+    """Warp a 2D label map using a displacement field transform."""
+    lbl = sitk.GetImageFromArray(label_np.astype(np.float32))
+    resampler = sitk.ResampleImageFilter()
+    resampler.SetReferenceImage(reference)
+    resampler.SetInterpolator(sitk.sitkNearestNeighbor)
+    resampler.SetTransform(transform)
+    warped = resampler.Execute(lbl)
+    return sitk.GetArrayFromImage(warped)
+
+
+def build_label(mat):
+    """Build a 3-class label from a mat file's endo_seg / myo_seg keys."""
+    lbl = np.zeros_like(mat['im'], dtype=int)
+    if 'myo_seg' in mat:
+        lbl[mat['myo_seg'] > 0.5] = 2
+    if 'endo_seg' in mat:
+        lbl[mat['endo_seg'] > 0.5] = 1
+    return lbl
+
+
+# Discrete colormap for 3-class label overlay
+LABEL_CMAP = mcolors.ListedColormap(['black', '#2196F3', '#4CAF50'])  # BG, Endo, Myo
+LABEL_NORM = mcolors.BoundaryNorm([0, 0.5, 1.5, 2.5], LABEL_CMAP.N)
 
 
 def visualize(fixed, moving, disp, out_path, step=8):
@@ -91,6 +118,54 @@ def visualize(fixed, moving, disp, out_path, step=8):
     plt.close()
 
 
+def visualize_labels(fixed, moving, prev_label, warped_label, curr_label, out_path):
+    """
+    6-panel figure showing label warp effect:
+      Row 1: previous image + label overlay,  current image + current GT overlay
+      Row 2: previous label (standalone),      warped label (standalone),     current GT label
+      + difference between warped and current GT
+    """
+    fig, axes = plt.subplots(2, 3, figsize=(16, 10))
+
+    # Row 1: images with label overlays
+    axes[0, 0].imshow(moving, cmap='gray')
+    axes[0, 0].imshow(prev_label, cmap=LABEL_CMAP, norm=LABEL_NORM, alpha=0.45)
+    axes[0, 0].set_title('Previous slice + label')
+    axes[0, 0].axis('off')
+
+    axes[0, 1].imshow(fixed, cmap='gray')
+    axes[0, 1].imshow(warped_label, cmap=LABEL_CMAP, norm=LABEL_NORM, alpha=0.45)
+    axes[0, 1].set_title('Current slice + warped label')
+    axes[0, 1].axis('off')
+
+    axes[0, 2].imshow(fixed, cmap='gray')
+    axes[0, 2].imshow(curr_label, cmap=LABEL_CMAP, norm=LABEL_NORM, alpha=0.45)
+    axes[0, 2].set_title('Current slice + GT label')
+    axes[0, 2].axis('off')
+
+    # Row 2: standalone labels
+    axes[1, 0].imshow(prev_label, cmap=LABEL_CMAP, norm=LABEL_NORM)
+    axes[1, 0].set_title('Previous label')
+    axes[1, 0].axis('off')
+
+    axes[1, 1].imshow(warped_label, cmap=LABEL_CMAP, norm=LABEL_NORM)
+    axes[1, 1].set_title('Warped label (pseudolabel)')
+    axes[1, 1].axis('off')
+
+    # Difference: highlight where warped != GT
+    diff = (warped_label != curr_label).astype(float)
+    axes[1, 2].imshow(fixed, cmap='gray', alpha=0.4)
+    axes[1, 2].imshow(diff, cmap='Reds', alpha=0.6, vmin=0, vmax=1)
+    mismatch_pct = 100.0 * diff.sum() / diff.size
+    axes[1, 2].set_title(f'Warped vs GT mismatch ({mismatch_pct:.1f}%)')
+    axes[1, 2].axis('off')
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=200, bbox_inches='tight')
+    print(f"Saved to {out_path}")
+    plt.close()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--mat_dir', type=str, required=True,
@@ -117,8 +192,16 @@ def main():
     print(f"Previous: {mat_files[idx - 1]}  →  Current: {mat_files[idx]}")
     print(f"Shape: {curr_img.shape}")
 
-    disp = compute_displacement_field(curr_img, prev_img)
+    disp, transform, ref_sitk = compute_displacement_field(curr_img, prev_img)
     visualize(curr_img, prev_img, disp, args.out, step=args.step)
+
+    # Label warp visualization
+    prev_label = build_label(prev_mat)
+    curr_label = build_label(curr_mat)
+    warped_label = warp_label(prev_label, transform, ref_sitk)
+
+    label_out = os.path.splitext(args.out)[0] + '_labels.png'
+    visualize_labels(curr_img, prev_img, prev_label, warped_label, curr_label, label_out)
 
 
 if __name__ == '__main__':
