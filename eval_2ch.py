@@ -110,6 +110,19 @@ def remap_acdc(label):
     return out
 
 
+def remap_mnm(label):
+    out = label.copy()
+    out[label == 3] = 0
+    return out
+
+
+def remap_lvquant(endo, epi):
+    label = np.zeros_like(endo, dtype=int)
+    label[epi > 0.5] = 2
+    label[endo > 0.5] = 1
+    return label
+
+
 def parse_info_cfg(path):
     info = {}
     with open(path, 'r', encoding='utf-8') as f:
@@ -132,12 +145,12 @@ def make_2ch_input(img_2d, prev_label_channel, mode):
     return torch.from_numpy(stacked).unsqueeze(0)
 
 
-def run_model_2ch(model, img_2d, prev_label_channel, mode, device):
+def run_model_2ch(model, img_2d, prev_label_channel, mode, device, num_classes=3):
     x = make_2ch_input(img_2d, prev_label_channel, mode).to(device)
     with torch.no_grad():
         logits = model(x)
         pred = logits.argmax(dim=1).cpu().numpy()[0]
-    next_prev = (pred.astype(np.float32) / 2.0)
+    next_prev = (pred.astype(np.float32) / max(num_classes - 1, 1))
     return pred, next_prev
 
 
@@ -191,7 +204,7 @@ def eval_acdc_mat_2ch(model, data_path, device, crop_size=256, num_classes=3, mo
         center = tuple(np.round(center_of_mass(gt == 2)).astype(int)) if np.any(gt == 2) else None
         img_c, gt_c = center_crop(img, crop_size, label=gt, center=center)
 
-        pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device)
+        pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device, num_classes)
 
         all_dice.append(compute_dice(pred, gt_c, num_classes))
         all_iou.append(compute_iou(pred, gt_c, num_classes))
@@ -259,11 +272,152 @@ def eval_acdc_raw_2ch(model, data_path, device, crop_size=256, num_classes=3, mo
                 center = tuple(np.round(center_of_mass(gt_r == 2)).astype(int)) if np.any(gt_r == 2) else None
                 img_c, gt_c = center_crop(im_normalize(img_r), crop_size, label=gt_r, center=center)
 
-                pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device)
+                pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device, num_classes)
 
                 all_dice.append(compute_dice(pred, gt_c, num_classes))
                 all_iou.append(compute_iou(pred, gt_c, num_classes))
                 all_asd.append(compute_asd(pred, gt_c, num_classes))
+
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+
+
+def eval_myops_mat_2ch(model, data_path, device, crop_size=256, num_classes=3, mode='prev'):
+    files = sorted([f for f in os.listdir(data_path) if f.endswith('.mat')], key=mat_sort_key)
+    assert len(files) > 0, f'No .mat files found in {data_path}'
+    print(f'  Found {len(files)} mat files')
+
+    all_dice, all_iou, all_asd = [], [], []
+    prev_label = None
+    current_case = None
+
+    for fname in tqdm(files, desc='MyoPS-2CH (.mat)'):
+        mat = loadmat(os.path.join(data_path, fname))
+        if 'im' not in mat or 'endo_seg' not in mat or 'myo_seg' not in mat:
+            continue
+
+        case_id = case_id_from_mat(fname)
+        if case_id != current_case:
+            prev_label = None
+            current_case = case_id
+
+        img = im_normalize(mat['im'].astype(float))
+        gt = np.zeros_like(mat['myo_seg'], dtype=int)
+        gt[mat['myo_seg'] > 0.5] = 2
+        gt[mat['endo_seg'] > 0.5] = 1
+
+        center = tuple(np.round(center_of_mass(gt == 2)).astype(int)) if np.any(gt == 2) else None
+        img_c, gt_c = center_crop(img, crop_size, label=gt, center=center)
+
+        pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device, num_classes)
+
+        all_dice.append(compute_dice(pred, gt_c, num_classes))
+        all_iou.append(compute_iou(pred, gt_c, num_classes))
+        all_asd.append(compute_asd(pred, gt_c, num_classes))
+
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+
+
+def eval_mnm_raw_2ch(model, data_path, device, crop_size=256, num_classes=3, mode='prev'):
+    import nibabel as nib
+
+    patients = sorted([p for p in os.listdir(data_path) if os.path.isdir(os.path.join(data_path, p))])
+    assert len(patients) > 0, f'No patient folders found in {data_path}'
+    print(f'  Found {len(patients)} patients')
+
+    all_dice, all_iou, all_asd = [], [], []
+
+    for patient in tqdm(patients, desc='MnM-2CH (raw)'):
+        pdir = os.path.join(data_path, patient)
+        img_path = os.path.join(pdir, f'{patient}_sa.nii.gz')
+        gt_path = os.path.join(pdir, f'{patient}_sa_gt.nii.gz')
+        if not os.path.exists(gt_path):
+            continue
+
+        img_nii = nib.load(img_path)
+        gt_nii = nib.load(gt_path)
+        img_vol = img_nii.get_fdata()
+        gt_vol = gt_nii.get_fdata().astype(int)
+        pixdim = img_nii.header['pixdim'][1:3]
+
+        labeled_frames = [t for t in range(gt_vol.shape[3]) if len(np.unique(gt_vol[:, :, :, t])) > 1]
+        if not labeled_frames:
+            continue
+
+        lv_vols = {t: (gt_vol[:, :, :, t] == 1).sum() for t in labeled_frames}
+        ed_frame = max(lv_vols, key=lv_vols.get)
+        ed_gt = gt_vol[:, :, :, ed_frame]
+        myo_per_slice = [(ed_gt[:, :, s] == 2).sum() for s in range(ed_gt.shape[2])]
+        ref_slice = int(np.argmax(myo_per_slice))
+
+        ref_lbl = ed_gt[:, :, ref_slice]
+        _, ref_lbl_r = zoom(ref_lbl.astype(float), pixdim, order=3), zoom(ref_lbl.astype(float), pixdim, order=0).astype(int)
+        crop_center = tuple(np.round(center_of_mass(ref_lbl_r == 2)).astype(int)) if np.any(ref_lbl_r == 2) else None
+
+        prev_label = None
+        for t in labeled_frames:
+            for s in range(img_vol.shape[2]):
+                img_s = img_vol[:, :, s, t]
+                gt_s = gt_vol[:, :, s, t]
+
+                img_r = zoom(img_s, pixdim, order=3)
+                gt_r = zoom(gt_s.astype(float), pixdim, order=0).astype(int)
+                gt_r = remap_mnm(gt_r)
+
+                img_c, gt_c = center_crop(im_normalize(img_r), crop_size, label=gt_r, center=crop_center)
+                pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device, num_classes)
+
+                all_dice.append(compute_dice(pred, gt_c, num_classes))
+                all_iou.append(compute_iou(pred, gt_c, num_classes))
+                all_asd.append(compute_asd(pred, gt_c, num_classes))
+
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+
+
+def eval_lvquant_2ch(model, data_path, device, crop_size=256, num_classes=3, mode='prev'):
+    files = sorted([f for f in os.listdir(data_path) if f.endswith('.mat')])
+    assert len(files) > 0, f'No .mat files found in {data_path}'
+
+    sample = loadmat(os.path.join(data_path, files[0]))
+    has_gt = 'endo' in sample and 'epi' in sample
+    if not has_gt:
+        raise ValueError('LVQuant path appears inference-only (no endo/epi). Use LVQuant/train for metric evaluation.')
+
+    print(f'  Found {len(files)} .mat files with ground truth')
+    all_dice, all_iou, all_asd = [], [], []
+
+    for fname in tqdm(files, desc='LVQuant-2CH'):
+        mat = loadmat(os.path.join(data_path, fname))
+        img_vol = mat['image']
+        endo_vol = mat['endo']
+        epi_vol = mat['epi']
+        pix_sp_val = mat['pix_spacing'].flatten()[0]
+        pix_sp = np.array([pix_sp_val, pix_sp_val], dtype=float)
+
+        n_frames = img_vol.shape[2]
+
+        myo_counts = []
+        for t in range(n_frames):
+            lbl_t = remap_lvquant(endo_vol[:, :, t], epi_vol[:, :, t])
+            myo_counts.append((lbl_t == 2).sum())
+        ref_frame = int(np.argmax(myo_counts))
+
+        ref_lbl = remap_lvquant(endo_vol[:, :, ref_frame], epi_vol[:, :, ref_frame])
+        ref_lbl_r = zoom(ref_lbl.astype(float), pix_sp, order=0).astype(int)
+        crop_center = tuple(np.round(center_of_mass(ref_lbl_r == 2)).astype(int)) if np.any(ref_lbl_r == 2) else None
+
+        prev_label = None
+        for t in range(n_frames):
+            img_s = img_vol[:, :, t].astype(float)
+            lbl_s = remap_lvquant(endo_vol[:, :, t], epi_vol[:, :, t])
+
+            img_r = zoom(img_s, pix_sp, order=3)
+            lbl_r = zoom(lbl_s.astype(float), pix_sp, order=0).astype(int)
+            img_c, lbl_c = center_crop(im_normalize(img_r), crop_size, label=lbl_r, center=crop_center)
+
+            pred, prev_label = run_model_2ch(model, img_c, prev_label, mode, device, num_classes)
+            all_dice.append(compute_dice(pred, lbl_c, num_classes))
+            all_iou.append(compute_iou(pred, lbl_c, num_classes))
+            all_asd.append(compute_asd(pred, lbl_c, num_classes))
 
     return np.array(all_dice), np.array(all_iou), np.array(all_asd)
 
@@ -274,7 +428,7 @@ CLASS_NAMES = ['Background', 'Endo/LV', 'Myocardium']
 def print_metrics(dataset_name, all_dice, all_iou, all_asd):
     if len(all_dice) == 0:
         print('No evaluated samples; cannot compute metrics.')
-        return
+        return None
 
     mean_dice = np.mean(all_dice, axis=0)
     mean_iou = np.mean(all_iou, axis=0)
@@ -294,23 +448,53 @@ def print_metrics(dataset_name, all_dice, all_iou, all_asd):
         print(f"  {name:<25s} {mean_dice[i]:8.4f} {mean_iou[i]:8.4f} {mean_asd[i]:8.4f}")
     print(f"{'=' * 60}\n")
 
+    return {
+        'num_samples': len(all_dice),
+        'mean_dice': mean_dice,
+        'mean_iou': mean_iou,
+        'mean_asd': mean_asd,
+        'fg_dice': float(np.mean(mean_dice[1:])),
+        'fg_iou': float(np.mean(mean_iou[1:])),
+        'fg_asd': float(np.nanmean(mean_asd[1:])),
+    }
+
 
 def save_metrics(output_dir, suffix, all_dice, all_iou, all_asd):
     os.makedirs(output_dir, exist_ok=True)
-    path = os.path.join(output_dir, f'eval_results_2ch_{suffix}.npz')
-    np.savez(path,
-             all_dice=all_dice, all_iou=all_iou, all_asd=all_asd,
-             mean_dice=np.mean(all_dice, axis=0) if len(all_dice) else np.array([]),
-             mean_iou=np.mean(all_iou, axis=0) if len(all_iou) else np.array([]),
-             mean_asd=np.nanmean(all_asd, axis=0) if len(all_asd) else np.array([]))
+    path = os.path.join(output_dir, f'eval_results_2ch_{suffix}.txt')
+
+    if len(all_dice) == 0:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('No evaluated samples; cannot compute metrics.\n')
+        print(f'Metrics saved to: {path}')
+        return
+
+    mean_dice = np.mean(all_dice, axis=0)
+    mean_iou = np.mean(all_iou, axis=0)
+    mean_asd = np.nanmean(all_asd, axis=0)
+
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('============================================================\n')
+        f.write('2-CHANNEL EVALUATION RESULTS\n')
+        f.write('============================================================\n')
+        f.write(f'Total slices evaluated: {len(all_dice)}\n\n')
+        f.write('Overall (excl. background):\n')
+        f.write(f'  Mean Dice : {np.mean(mean_dice[1:]):.4f}\n')
+        f.write(f'  Mean IoU  : {np.mean(mean_iou[1:]):.4f}\n')
+        f.write(f'  Mean ASD  : {np.nanmean(mean_asd[1:]):.4f} px\n\n')
+        f.write(f"{'Class':<25s} {'Dice':>8s} {'IoU':>8s} {'ASD(px)':>8s}\n")
+        f.write(f"{'-' * 51}\n")
+        for i, name in enumerate(CLASS_NAMES):
+            f.write(f"{name:<25s} {mean_dice[i]:8.4f} {mean_iou[i]:8.4f} {mean_asd[i]:8.4f}\n")
+
     print(f'Metrics saved to: {path}')
 
 
 def main():
     parser = argparse.ArgumentParser(description='2-channel segmentation evaluation')
-    parser.add_argument('--dataset', type=str, default='ACDC', choices=['ACDC'])
-    parser.add_argument('--data_path', type=str, default='../../Dataset/ACDC/test',
-                        help='Path to ACDC test data (.mat folder or raw patient folders)')
+    parser.add_argument('--dataset', type=str, default='ACDC', choices=['ACDC', 'MnM', 'LVQuant', 'MyoPS'])
+    parser.add_argument('--data_path', type=str, default=None,
+                        help='Override dataset path')
     parser.add_argument('--checkpoint', type=str, required=True,
                         help='Path to 2-channel segmentation checkpoint')
     parser.add_argument('--mode', type=str, default='prev', choices=['prev', 'zero'],
@@ -320,6 +504,16 @@ def main():
     parser.add_argument('--output_dir', type=str, default='results')
     parser.add_argument('--device', type=str, default='cuda', choices=['cuda', 'cpu'])
     args = parser.parse_args()
+
+    dataset_defaults = {
+        'ACDC': '../../Dataset/ACDC/test',
+        'MnM': '../../Dataset/MnM/Testing',
+        'LVQuant': '../../Dataset/LVQuant/train',
+        'MyoPS': '../../Code/pttea_seg/MyoPS_Processed/test',
+    }
+
+    if args.data_path is None:
+        args.data_path = dataset_defaults[args.dataset]
 
     data_path = os.path.abspath(args.data_path)
     if not os.path.exists(data_path):
@@ -337,15 +531,28 @@ def main():
     if src_feats is not None and src_feats != 2:
         raise ValueError(f'Checkpoint src_feats={src_feats}; this evaluator expects a 2-channel model.')
 
-    has_mat = any(f.endswith('.mat') for f in os.listdir(data_path))
-    if has_mat:
-        dice, iou, asd = eval_acdc_mat_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
-        suffix = f'acdc_mat_{args.mode}'
-    else:
-        dice, iou, asd = eval_acdc_raw_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
-        suffix = f'acdc_raw_{args.mode}'
+    if args.dataset == 'ACDC':
+        has_mat = any(f.endswith('.mat') for f in os.listdir(data_path))
+        if has_mat:
+            dice, iou, asd = eval_acdc_mat_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
+            suffix = f'acdc_mat_{args.mode}'
+        else:
+            dice, iou, asd = eval_acdc_raw_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
+            suffix = f'acdc_raw_{args.mode}'
 
-    print_metrics('ACDC', dice, iou, asd)
+    elif args.dataset == 'MyoPS':
+        dice, iou, asd = eval_myops_mat_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
+        suffix = f'myops_{args.mode}'
+
+    elif args.dataset == 'MnM':
+        dice, iou, asd = eval_mnm_raw_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
+        suffix = f'mnm_{args.mode}'
+
+    elif args.dataset == 'LVQuant':
+        dice, iou, asd = eval_lvquant_2ch(model, data_path, device, args.crop_size, args.num_classes, args.mode)
+        suffix = f'lvquant_{args.mode}'
+
+    print_metrics(args.dataset, dice, iou, asd)
     save_metrics(args.output_dir, suffix, dice, iou, asd)
 
 

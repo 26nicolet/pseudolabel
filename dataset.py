@@ -157,10 +157,22 @@ def load_data_mri_2d_classifier(data_path, file_name, if_test=False):
         file = loadmat(file_path)
         input = file['im']
         input = im_normalize(input)
-        # Construct mask from separate segmentations
-        mask = np.zeros_like(file['myo_seg'])
-        mask[file['myo_seg']>0.5] = 2  # label myocardium as 2
-        mask[file['endo_seg']>0.5] = 1  # label endocardium as 1
+        
+        # Check if segmentation labels exist (inference mode handling)
+        if 'myo_seg' in file and 'endo_seg' in file:
+            # Construct mask from separate segmentations
+            mask = np.zeros_like(file['myo_seg'])
+            mask[file['myo_seg']>0.5] = 2  # label myocardium as 2
+            mask[file['endo_seg']>0.5] = 1  # label endocardium as 1
+        elif 'endo' in file and 'epi' in file: # LVQuant training labels
+             endo_vol = file['endo']
+             epi_vol = file['epi']
+             mask = np.zeros_like(endo_vol)
+             mask[epi_vol > 0.5] = 2
+             mask[endo_vol > 0.5] = 1
+        else:
+            # No labels found (LVQuant test, etc.) - return dummy zeros
+            mask = np.zeros_like(input)
     
     # Crop to 128x128 around myocardium centroid (following ACDC paper)
     input, mask = crop_to_centroid(input, mask, crop_size=128)
@@ -220,15 +232,58 @@ def load_data_mri_2d(data_path, file_name, if_test=False, crop_size=128):
         input = im_normalize(input)
         # Label already contains segmentation (endocardium=1, myocardium=2)
         label = file['label']
+    elif os.path.isdir(file_path): # RAW MnM directory processing
+         # Assume MnM folder structure: patient/patient_sa.nii.gz, patient/patient_sa_gt.nii.gz
+         import nibabel as nib
+         patient_id = file_name
+         img_path = os.path.join(file_path, f'{patient_id}_sa.nii.gz')
+         gt_path = os.path.join(file_path, f'{patient_id}_sa_gt.nii.gz')
+         
+         if not os.path.exists(img_path):
+             # Try alternate naming or skip? For now, raise error or return dummy
+             print(f"Warning: Image not found for {patient_id}")
+             # Return dummy
+             return np.zeros((1, crop_size, crop_size)), np.zeros((1, crop_size, crop_size))
+
+         img_nii = nib.load(img_path)
+         img_vol = img_nii.get_fdata() # (H, W, S, T)
+         pixdim = img_nii.header['pixdim'][1:3]
+         
+         # For simplicity, during inference on MnM, adaptation usually happens on a per-slice basis.
+         # BUT `dataset.py` is designed to return ONE 2D image/label pair per index.
+         # So we cannot return a 3D/4D volume here unless we change `__getitem__`.
+         # The current `MRI_2D_Dataset` assumes `file_names` list maps 1-to-1 to samples.
+         # For raw MnM, `file_names` are patient FOLDERS. One folder contains MANY slices/frames.
+         # This architecture mismatch means we cannot simply patch `load_data_mri_2d`.
+         
+         # Fallback: Raise error that MnM requires pre-processing into 2D slices.
+         raise NotImplementedError("Raw MnM dataset requires preprocessing into 2D .mat or .h5 slices for this dataloader.")
+
     else:
         # MAT files have 'im', 'endo_seg', 'myo_seg' keys
         file = loadmat(file_path)
-        input = file['im']
+        if 'im' in file:
+            input = file['im']
+        elif 'image' in file: # LVQuant key
+             input = file['image']
+
         input = im_normalize(input)
-        # Construct label from separate segmentations
-        label = np.zeros_like(file['myo_seg'])
-        label[file['myo_seg']>0.5] = 2  # label myocardium as 2
-        label[file['endo_seg']>0.5] = 1  # label endocardium as 1
+        
+        # Check labels
+        if 'myo_seg' in file and 'endo_seg' in file:
+            # Construct label from separate segmentations
+            label = np.zeros_like(file['myo_seg'])
+            label[file['myo_seg']>0.5] = 2  # label myocardium as 2
+            label[file['endo_seg']>0.5] = 1  # label endocardium as 1
+        elif 'endo' in file and 'epi' in file: # LVQuant training labels
+             endo_vol = file['endo']
+             epi_vol = file['epi']
+             label = np.zeros_like(endo_vol)
+             label[epi_vol > 0.5] = 2
+             label[endo_vol > 0.5] = 1
+        else:
+             # dummy label
+             label = np.zeros_like(input)
     
     # Crop to crop_size around myocardium centroid (following ACDC paper)
     input, label = crop_to_centroid(input, label, crop_size=crop_size)

@@ -10,6 +10,9 @@ from torch.utils.data import DataLoader
 from scipy.io import loadmat, savemat
 import torch.nn as nn
 import time
+import sys
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+from registration_utils import register_and_warp_2d
 
 import copy
 
@@ -63,15 +66,24 @@ assert args.model_type in ['unet']
 print(os.listdir('../../'))
 
 
-test_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'test/*.h5'))
-if len(test_files) == 0:
-    test_files = glob.glob(os.path.join('../../Dataset', args.dataset, 'test/*.mat'))
+if args.dataset == 'MnM':
+    data_path = os.path.join('../../Dataset/', args.dataset, 'Testing')
+elif args.dataset == 'MyoPS':
+    # Point to processed tokens
+    data_path = os.path.join('../../Code/pttea_seg/MyoPS_Processed/test')
+elif args.dataset == 'LVQuant':
+    data_path = os.path.join('../../Dataset/', args.dataset, 'train')
+else:
+    data_path = os.path.join('../../Dataset/', args.dataset, 'test')
 
-assert len(test_files) > 0, 'Could not find any testing data.'
+test_files = glob.glob(os.path.join(data_path, '*.h5'))
+if len(test_files) == 0:
+    test_files = glob.glob(os.path.join(data_path, '*.mat'))
+
+assert len(test_files) > 0, f'Could not find any testing data in {data_path}'
 
 if args.dataset == 'ACDC_small' or args.dataset == 'ACDC' or args.dataset == 'MnM' or args.dataset == 'LVQuant' or args.dataset == 'MyoPS':
-    # test_set = MRI_2D_Dataset_Classifier(os.path.join('../../Dataset/', args.dataset, 'test'), if_test=True)
-    test_set = MRI_2D_Dataset(os.path.join('../../Dataset/', args.dataset, 'test'), if_test=True)
+    test_set = MRI_2D_Dataset(data_path, if_test=True)
 if args.dataset == 'gmsc_site1' or args.dataset == 'gmsc_site2' or args.dataset == 'gmsc_site3' or args.dataset == 'gmsc_site4' or args.dataset == 'gmsc_site2_all' or args.dataset == 'gmsc_site2_split1':
     test_set = GMSCDataset(os.path.join('../../Dataset/', args.dataset, 'test'), if_test=True)
 if args.dataset == 'chn' or args.dataset == 'mcu' or args.dataset == 'jsrt':
@@ -225,31 +237,44 @@ for batch in test_data_loader:
     batch_case = extract_case_id(file_name[0]) if len(file_name) > 0 else None
     if args.use_pseudolabel and args.pseudolabel_reset == 'case':
         if current_case != batch_case:
-            prev_label_channel = None
-            best_label_channel = None
+            prev_label_np = None
+            prev_img_np = None
+            best_label_np = None
+            best_img_np = None
             best_energy = None
             current_case = batch_case
 
     n_sample = inputs_test.size(0)
 
+    # Prepare Warped Pseudolabel (if possible)
+    curr_img_np = inputs_test[0,0].cpu().numpy()
+    target_pseudo = None
+    
+    if args.use_pseudolabel:
+        warped_np = None
+        if args.pseudolabel_mode == 'prev':
+            if prev_label_np is not None and prev_img_np is not None:
+                warped_np = register_and_warp_2d(curr_img_np, prev_img_np, prev_label_np)
+        elif args.pseudolabel_mode == 'best':
+            if best_label_np is not None and best_img_np is not None:
+                warped_np = register_and_warp_2d(curr_img_np, best_img_np, best_label_np)
+        
+        if warped_np is not None:
+            # Convert to tensor (B, H, W)
+            target_pseudo = torch.from_numpy(warped_np).long().to(device).unsqueeze(0)
+
     # define the target label
     target_label = torch.zeros((n_sample, 1, args.n_blocks, args.n_blocks)).to(device)
     target = target_label.view(n_sample, 1, args.n_blocks, args.n_blocks).float()
-
+    
+    criterion_ce = nn.CrossEntropyLoss()
 
     for iteration in range(args.num_iterations):
 
         optimizer.zero_grad()
 
-        if args.use_pseudolabel:
-            if prev_label_channel is None:
-                pseudo_channel = torch.zeros((n_sample, 1, inputs_test.shape[2], inputs_test.shape[3]),
-                                            device=device, dtype=inputs_test.dtype)
-            else:
-                pseudo_channel = prev_label_channel
-            seg_input = torch.cat([inputs_test, pseudo_channel], dim=1)
-        else:
-            seg_input = inputs_test
+        # Input is just the image (channels=1 presumably)
+        seg_input = inputs_test 
 
         y_preds = model_seg(seg_input)
         y_preds_prob = softmax_fn(y_preds)
@@ -267,6 +292,10 @@ for batch in test_data_loader:
 
         # compute the loss to do gradient ascent
         loss = - criterion(output, target)
+        
+        if target_pseudo is not None:
+             loss_pl = criterion_ce(y_preds, target_pseudo)
+             loss += loss_pl # Weight = 1.0
 
         # backpropagate
         loss.backward()
@@ -289,17 +318,18 @@ for batch in test_data_loader:
 
     # save the results
     pred_cls = y_preds_prob.argmax(dim=1).detach().float()
-    pred_channel = (pred_cls / max(args.numclasses - 1, 1)).unsqueeze(1)
     pred_energy = sigmoid_fn(model(y_preds_prob)).mean().item()
-
+    
     if args.use_pseudolabel:
-        if args.pseudolabel_mode == 'prev':
-            prev_label_channel = pred_channel
-        else:
+        curr_pred_np = pred_cls[0].cpu().numpy().astype(np.uint8) # (H, W)
+        prev_label_np = curr_pred_np
+        prev_img_np = curr_img_np 
+        
+        if args.pseudolabel_mode == 'best':
             if (best_energy is None) or (pred_energy < best_energy):
                 best_energy = pred_energy
-                best_label_channel = pred_channel
-            prev_label_channel = best_label_channel
+                best_label_np = curr_pred_np
+                best_img_np = curr_img_np
 
     for idx in range(n_sample):
         save_file = {'im': inputs_test.cpu().detach().numpy()[idx,0], 
