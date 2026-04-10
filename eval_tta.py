@@ -24,6 +24,8 @@ from dataset import im_normalize, MRI_2D_Dataset, crop_to_centroid
 
 # Registration backend is selected at runtime via --registration flag.
 # Default import is Demons; overridden in main() if 'affine' is chosen.
+from torch.utils.tensorboard import SummaryWriter
+
 from registration_utils import register_and_warp_2d as _register_demons
 from registration_utils_affine import register_and_warp_2d as _register_affine
 
@@ -50,7 +52,9 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
                       prev_img_np=None, prev_label_np=None,
                       prev_confidence_np=None,
                       pseudolabel_strategy='hard',
-                      num_iterations=10, lr=0.01, device='cuda'):
+                      num_iterations=10, lr=0.01, device='cuda',
+                      writer=None, global_step=None,
+                      model_state=None):
     """
     Run TTA on a SINGLE image tensor (1, C, H, W).
 
@@ -63,15 +67,25 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
             'confidence' — weight CE per-pixel by prev prediction confidence.
             'entropy'    — no pseudolabel; minimize prediction entropy instead
                            (self-supervised, immune to registration cascade).
+        model_state: dict with 'model' and 'optimizer' to accumulate adaptation
+            across slices within a case.  When None a fresh deep-copy is made
+            (first slice of a new case).
 
-    Returns: pred_label (H, W), pred_prob (1, C, H, W), confidence_map (H, W)
+    Returns: pred_label (H, W), pred_prob (1, C, H, W), confidence_map (H, W),
+             iter_losses (list[float]), model_state (dict)
     """
-    # Create a fresh copy of the model for this instance/batch
-    model_seg = copy.deepcopy(model_seg_base)
-    model_seg = configure_model_for_tent(model_seg)
-    model_seg.to(device)
-    
-    optimizer = torch.optim.Adam([p for p in model_seg.parameters() if p.requires_grad], lr=lr)
+    # Reuse or create model + optimizer
+    if model_state is not None:
+        model_seg = model_state['model']
+        optimizer = model_state['optimizer']
+        model_seg.train()  # ensure train mode for BN
+    else:
+        model_seg = copy.deepcopy(model_seg_base)
+        model_seg = configure_model_for_tent(model_seg)
+        model_seg.to(device)
+        optimizer = torch.optim.Adam(
+            [p for p in model_seg.parameters() if p.requires_grad], lr=lr)
+
     criterion_energy = nn.BCEWithLogitsLoss()
     softmax_fn = nn.Softmax(dim=1)
     
@@ -100,6 +114,8 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
     else:
         criterion_ce = nn.CrossEntropyLoss()
 
+    iter_losses = []  # track per-iteration pseudolabel CE loss
+
     for i in range(num_iterations):
         optimizer.zero_grad()
         
@@ -115,10 +131,12 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
         loss_energy = - criterion_energy(energy_out, target_energy)
         loss = loss_energy
         
+        loss_pl_val = None
         if pseudolabel_strategy == 'entropy':
             # Entropy minimization: -sum(p * log(p)) per pixel, averaged
             log_probs = torch.log(y_probs + 1e-8)
             entropy = -(y_probs * log_probs).sum(dim=1)  # (B, H, W)
+            loss_pl_val = entropy.mean().item()
             loss += entropy.mean()
         elif target_pseudo is not None:
             if pixel_weights is not None:
@@ -126,8 +144,26 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
                 loss_pl = (loss_pl_map * pixel_weights).mean()
             else:
                 loss_pl = criterion_ce(y_preds, target_pseudo)
+            loss_pl_val = loss_pl.item()
             loss += loss_pl
-            
+
+        iter_losses.append(loss_pl_val if loss_pl_val is not None else 0.0)
+
+        # Log to TensorBoard
+        if writer is not None and global_step is not None:
+            writer.add_scalar('pseudolabel_ce_loss/per_step',
+                              iter_losses[-1],
+                              global_step * num_iterations + i)
+            writer.add_scalar(f'pseudolabel_ce_loss/iter_{i}',
+                              iter_losses[-1],
+                              global_step)
+            writer.add_scalar('energy_loss/per_step',
+                              loss_energy.item(),
+                              global_step * num_iterations + i)
+            writer.add_scalar('total_loss/per_step',
+                              loss.item(),
+                              global_step * num_iterations + i)
+
         loss.backward()
         optimizer.step()
         
@@ -138,8 +174,11 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
         final_probs = softmax_fn(final_preds)
         final_cls = final_probs.argmax(dim=1).cpu().numpy()[0]
         confidence_map = final_probs.max(dim=1)[0].cpu().numpy()[0]  # (H, W)
+    
+    # Return model state so the next slice can continue adapting
+    out_state = {'model': model_seg, 'optimizer': optimizer}
         
-    return final_cls, final_probs, confidence_map
+    return final_cls, final_probs, confidence_map, iter_losses, out_state
 
 # ──────────────────────────────────────────────────────────────────────
 # Metrics (Copied from eval.py)
@@ -255,11 +294,13 @@ def find_crop_center(label_2d, class_id=2):
 # Main Evaluation Loops (Modified for TTA)
 # ──────────────────────────────────────────────────────────────────────
 
-def eval_acdc_tta(model_seg, model_energy, data_path, device, args):
+def eval_acdc_tta(model_seg, model_energy, data_path, device, args, writer=None):
     import h5py
     import nibabel as nib
 
     all_dice, all_iou, all_asd = [], [], []
+    all_iter_losses = []  # list of per-iteration loss arrays
+    slice_idx = 0
     
     # 1. Handling MAT files (Processed ACDC)
     mat_files = sorted([f for f in os.listdir(data_path) if f.endswith('.mat')])
@@ -275,8 +316,10 @@ def eval_acdc_tta(model_seg, model_energy, data_path, device, args):
         current_case = None
 
         for fname in tqdm(mat_files, desc='ACDC TTA'):
-            # Detect case change
-            case_id = fname.split('_frame')[0]
+            # Detect case change — handle both naming conventions:
+            #   "patientXX_frameYY_sliceZZ.mat" and "patientXX_ED.mat" / "patientXX_ES.mat"
+            m = re.match(r'(patient\d+)', fname)
+            case_id = m.group(1) if m else fname.split('.')[0]
             if case_id != current_case:
                 prev_img = None
                 prev_label = None
@@ -296,13 +339,16 @@ def eval_acdc_tta(model_seg, model_energy, data_path, device, args):
             x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
             
             # TTA Step
-            pred, _, conf = adapt_and_predict(
+            pred, _, conf, i_losses, _ = adapt_and_predict(
                 model_seg, model_energy, x, 
                 prev_img_np=prev_img, prev_label_np=prev_label,
                 prev_confidence_np=prev_confidence,
                 pseudolabel_strategy=args.pseudolabel_strategy,
-                num_iterations=args.num_iterations, lr=args.lr, device=device
+                num_iterations=args.num_iterations, lr=args.lr, device=device,
+                writer=writer, global_step=slice_idx
             )
+            all_iter_losses.append(i_losses)
+            slice_idx += 1
             
             # Update history
             prev_img = img_c
@@ -313,7 +359,7 @@ def eval_acdc_tta(model_seg, model_energy, data_path, device, args):
             all_iou.append(compute_iou(pred, gt_c, args.num_classes))
             all_asd.append(compute_asd(pred, gt_c, args.num_classes))
 
-        return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+        return np.array(all_dice), np.array(all_iou), np.array(all_asd), all_iter_losses
     
     # 2. Handling Raw Patient Folders (Original ACDC)
     patient_dirs = sorted([p for p in os.listdir(data_path) if p.startswith('patient')])
@@ -369,13 +415,16 @@ def eval_acdc_tta(model_seg, model_energy, data_path, device, args):
                     
                     x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
                     
-                    pred, _, conf = adapt_and_predict(
+                    pred, _, conf, i_losses, _ = adapt_and_predict(
                         model_seg, model_energy, x,
                         prev_img_np=prev_img, prev_label_np=prev_label,
                         prev_confidence_np=prev_confidence,
                         pseudolabel_strategy=args.pseudolabel_strategy,
-                        num_iterations=args.num_iterations, lr=args.lr, device=device
+                        num_iterations=args.num_iterations, lr=args.lr, device=device,
+                        writer=writer, global_step=slice_idx
                     )
+                    all_iter_losses.append(i_losses)
+                    slice_idx += 1
                     
                     prev_img = img_c
                     prev_label = pred.astype(np.uint8)
@@ -385,17 +434,19 @@ def eval_acdc_tta(model_seg, model_energy, data_path, device, args):
                     all_iou.append(compute_iou(pred, gt_c, args.num_classes))
                     all_asd.append(compute_asd(pred, gt_c, args.num_classes))
                     
-        return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+        return np.array(all_dice), np.array(all_iou), np.array(all_asd), all_iter_losses
         
-    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd), all_iter_losses
 
 
-def eval_mnm_tta(model_seg, model_energy, data_path, device, args):
+def eval_mnm_tta(model_seg, model_energy, data_path, device, args, writer=None):
     import nibabel as nib
     patients = sorted([p for p in os.listdir(data_path) if os.path.isdir(os.path.join(data_path, p))])
     print(f"  Found {len(patients)} patients (MnM)")
     
     all_dice, all_iou, all_asd = [], [], []
+    all_iter_losses = []
+    slice_idx = 0
 
     for patient in tqdm(patients, desc='MnM TTA'):
         pdir = os.path.join(data_path, patient)
@@ -427,13 +478,16 @@ def eval_mnm_tta(model_seg, model_energy, data_path, device, args):
                 
                 x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
                 
-                pred, _, conf = adapt_and_predict(
+                pred, _, conf, i_losses, _ = adapt_and_predict(
                     model_seg, model_energy, x, 
                     prev_img_np=prev_img, prev_label_np=prev_label,
                     prev_confidence_np=prev_confidence,
                     pseudolabel_strategy=args.pseudolabel_strategy,
-                    num_iterations=args.num_iterations, lr=args.lr, device=device
+                    num_iterations=args.num_iterations, lr=args.lr, device=device,
+                    writer=writer, global_step=slice_idx
                 )
+                all_iter_losses.append(i_losses)
+                slice_idx += 1
                 
                 prev_img = img_c
                 prev_label = pred.astype(np.uint8)
@@ -443,9 +497,9 @@ def eval_mnm_tta(model_seg, model_energy, data_path, device, args):
                 all_iou.append(compute_iou(pred, gt_c, args.num_classes))
                 all_asd.append(compute_asd(pred, gt_c, args.num_classes))
 
-    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd), all_iter_losses
 
-def eval_myops_tta(model_seg, model_energy, data_path, device, args):
+def eval_myops_tta(model_seg, model_energy, data_path, device, args, writer=None):
     # MyoPS Processed (mat files presumed for compatibility)
     # The previous eval_pttea failed on MyoPS path, but eval_myops.py handled it?
     # No, user said pttea failed on MnM.
@@ -456,6 +510,8 @@ def eval_myops_tta(model_seg, model_energy, data_path, device, args):
     print(f"  Found {len(mat_files)} mat files (MyoPS)")
     
     all_dice, all_iou, all_asd = [], [], []
+    all_iter_losses = []
+    slice_idx = 0
     
     prev_img = None
     prev_label = None
@@ -484,13 +540,16 @@ def eval_myops_tta(model_seg, model_energy, data_path, device, args):
         
         x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
         
-        pred, _, conf = adapt_and_predict(
+        pred, _, conf, i_losses, _ = adapt_and_predict(
             model_seg, model_energy, x, 
             prev_img_np=prev_img, prev_label_np=prev_label,
             prev_confidence_np=prev_confidence,
             pseudolabel_strategy=args.pseudolabel_strategy,
-            num_iterations=args.num_iterations, lr=args.lr, device=device
+            num_iterations=args.num_iterations, lr=args.lr, device=device,
+            writer=writer, global_step=slice_idx
         )
+        all_iter_losses.append(i_losses)
+        slice_idx += 1
         
         prev_img = img_c
         prev_label = pred.astype(np.uint8)
@@ -500,9 +559,9 @@ def eval_myops_tta(model_seg, model_energy, data_path, device, args):
         all_iou.append(compute_iou(pred, gt_c, args.num_classes))
         all_asd.append(compute_asd(pred, gt_c, args.num_classes))
 
-    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd), all_iter_losses
 
-def eval_lvquant_tta(model_seg, model_energy, data_path, device, args):
+def eval_lvquant_tta(model_seg, model_energy, data_path, device, args, writer=None):
     mat_files = sorted([f for f in os.listdir(data_path) if f.endswith('.mat')])
     assert len(mat_files) > 0, f"No .mat files found in {data_path}"
 
@@ -512,15 +571,17 @@ def eval_lvquant_tta(model_seg, model_energy, data_path, device, args):
 
     if has_gt:
         print(f"  Found {len(mat_files)} mat files WITH ground truth (LVQuant train)")
-        return _eval_lvquant_tta_with_gt(model_seg, model_energy, data_path, mat_files, device, args)
+        return _eval_lvquant_tta_with_gt(model_seg, model_energy, data_path, mat_files, device, args, writer=writer)
     else:
         print(f"  Found {len(mat_files)} mat files (inference-only, no GT labels)")
-        return _infer_lvquant_tta(model_seg, model_energy, data_path, mat_files, device, args)
+        return _infer_lvquant_tta(model_seg, model_energy, data_path, mat_files, device, args, writer=writer)
 
 
-def _eval_lvquant_tta_with_gt(model_seg, model_energy, data_path, mat_files, device, args):
+def _eval_lvquant_tta_with_gt(model_seg, model_energy, data_path, mat_files, device, args, writer=None):
     """LVQuant TTA with ground truth (train split). Images are (H, W, 20)."""
     all_dice, all_iou, all_asd = [], [], []
+    all_iter_losses = []
+    slice_idx = 0
 
     for fname in tqdm(mat_files, desc='LVQuant TTA (eval)'):
         mat = loadmat(os.path.join(data_path, fname))
@@ -557,13 +618,16 @@ def _eval_lvquant_tta_with_gt(model_seg, model_energy, data_path, mat_files, dev
 
             x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
 
-            pred, _, conf = adapt_and_predict(
+            pred, _, conf, i_losses, _ = adapt_and_predict(
                 model_seg, model_energy, x,
                 prev_img_np=prev_img, prev_label_np=prev_label,
                 prev_confidence_np=prev_confidence,
                 pseudolabel_strategy=args.pseudolabel_strategy,
-                num_iterations=args.num_iterations, lr=args.lr, device=device
+                num_iterations=args.num_iterations, lr=args.lr, device=device,
+                writer=writer, global_step=slice_idx
             )
+            all_iter_losses.append(i_losses)
+            slice_idx += 1
 
             prev_img = img_c
             prev_label = pred.astype(np.uint8)
@@ -573,12 +637,14 @@ def _eval_lvquant_tta_with_gt(model_seg, model_energy, data_path, mat_files, dev
             all_iou.append(compute_iou(pred, lbl_c, args.num_classes))
             all_asd.append(compute_asd(pred, lbl_c, args.num_classes))
 
-    return np.array(all_dice), np.array(all_iou), np.array(all_asd)
+    return np.array(all_dice), np.array(all_iou), np.array(all_asd), all_iter_losses
 
 
-def _infer_lvquant_tta(model_seg, model_energy, data_path, mat_files, device, args):
+def _infer_lvquant_tta(model_seg, model_energy, data_path, mat_files, device, args, writer=None):
     """LVQuant TTA inference-only (test split, no labels). Images are (20, H, W)."""
     predictions = {}
+    all_iter_losses = []
+    slice_idx = 0
 
     for fname in tqdm(mat_files, desc='LVQuant TTA (infer)'):
         mat = loadmat(os.path.join(data_path, fname))
@@ -599,13 +665,16 @@ def _infer_lvquant_tta(model_seg, model_energy, data_path, mat_files, device, ar
 
             x = torch.from_numpy(img_c[np.newaxis, np.newaxis]).float().to(device)
 
-            pred, _, conf = adapt_and_predict(
+            pred, _, conf, i_losses, _ = adapt_and_predict(
                 model_seg, model_energy, x,
                 prev_img_np=prev_img, prev_label_np=prev_label,
                 prev_confidence_np=prev_confidence,
                 pseudolabel_strategy=args.pseudolabel_strategy,
-                num_iterations=args.num_iterations, lr=args.lr, device=device
+                num_iterations=args.num_iterations, lr=args.lr, device=device,
+                writer=writer, global_step=slice_idx
             )
+            all_iter_losses.append(i_losses)
+            slice_idx += 1
 
             prev_img = img_c
             prev_label = pred.astype(np.uint8)
@@ -616,7 +685,7 @@ def _infer_lvquant_tta(model_seg, model_energy, data_path, mat_files, device, ar
 
     print(f"  Inference complete for {len(predictions)} patients (no metrics, no GT)")
     # Return empty arrays so print_metrics gracefully handles it
-    return np.array([]), np.array([]), np.array([])
+    return np.array([]), np.array([]), np.array([]), all_iter_losses
 
 # ──────────────────────────────────────────────────────────────────────
 # Main
@@ -680,6 +749,12 @@ def main():
     print(f"Seg Model: {args.checkpoint}")
     print(f"Energy Model: {args.energy_checkpoint}")
     
+    # TensorBoard writer
+    from datetime import datetime
+    log_dir = os.path.join('runs', f'tta_{args.dataset}_{args.pseudolabel_strategy}_{datetime.now().strftime("%Y%m%d_%H%M%S")}')
+    writer = SummaryWriter(log_dir=log_dir)
+    print(f"TensorBoard log dir: {log_dir}")
+    
     # Load Models
     # 1. Segmentation
     model_seg = Unet3DSeg.load(args.checkpoint, device)
@@ -693,13 +768,25 @@ def main():
     model_energy.eval()
     
     if args.dataset == 'ACDC':
-        dice, iou, asd = eval_acdc_tta(model_seg, model_energy, args.data_path, device, args)
+        dice, iou, asd, iter_losses = eval_acdc_tta(model_seg, model_energy, args.data_path, device, args, writer=writer)
     elif args.dataset == 'MnM':
-        dice, iou, asd = eval_mnm_tta(model_seg, model_energy, args.data_path, device, args)
+        dice, iou, asd, iter_losses = eval_mnm_tta(model_seg, model_energy, args.data_path, device, args, writer=writer)
     elif args.dataset == 'LVQuant':
-        dice, iou, asd = eval_lvquant_tta(model_seg, model_energy, args.data_path, device, args)
+        dice, iou, asd, iter_losses = eval_lvquant_tta(model_seg, model_energy, args.data_path, device, args, writer=writer)
     elif args.dataset == 'MyoPS':
-        dice, iou, asd = eval_myops_tta(model_seg, model_energy, args.data_path, device, args)
+        dice, iou, asd, iter_losses = eval_myops_tta(model_seg, model_energy, args.data_path, device, args, writer=writer)
+    
+    # Write aggregate sensitivity curve: mean CE loss at each iteration index
+    if len(iter_losses) > 0:
+        iter_losses_arr = np.array(iter_losses)  # (num_slices, num_iterations)
+        mean_per_iter = np.mean(iter_losses_arr, axis=0)
+        for i, val in enumerate(mean_per_iter):
+            writer.add_scalar('sensitivity/mean_pseudolabel_ce_loss', val, i)
+        print("\nSensitivity (mean pseudolabel CE loss per iteration):")
+        for i, val in enumerate(mean_per_iter):
+            print(f"  Iter {i}: {val:.6f}")
+    
+    writer.close()
         
     print_metrics(args.dataset, dice, iou, asd)
 
