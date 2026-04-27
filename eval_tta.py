@@ -54,7 +54,8 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
                       pseudolabel_strategy='hard',
                       num_iterations=10, lr=0.01, device='cuda',
                       writer=None, global_step=None,
-                      model_state=None):
+                      model_state=None,
+                      min_delta=1e-4, patience=3, max_iterations=None):
     """
     Run TTA on a SINGLE image tensor (1, C, H, W).
 
@@ -115,25 +116,24 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
         criterion_ce = nn.CrossEntropyLoss()
 
     iter_losses = []  # track per-iteration pseudolabel CE loss
+    best_loss = float('inf')
+    steps_since_improve = 0
+    actual_iters = 0
+    if max_iterations is None:
+        max_iterations = num_iterations
 
-    for i in range(num_iterations):
+    for i in range(max_iterations):
         optimizer.zero_grad()
-        
         y_preds = model_seg(image_tensor)
         y_probs = softmax_fn(y_preds)
-        
         # Energy score
         energy_out = energy_model(y_probs)
-        
         if target_energy is None:
             target_energy = torch.zeros_like(energy_out).float().to(device)
-            
         loss_energy = - criterion_energy(energy_out, target_energy)
         loss = loss_energy
-        
         loss_pl_val = None
         if pseudolabel_strategy == 'entropy':
-            # Entropy minimization: -sum(p * log(p)) per pixel, averaged
             log_probs = torch.log(y_probs + 1e-8)
             entropy = -(y_probs * log_probs).sum(dim=1)  # (B, H, W)
             loss_pl_val = entropy.mean().item()
@@ -146,27 +146,33 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
                 loss_pl = criterion_ce(y_preds, target_pseudo)
             loss_pl_val = loss_pl.item()
             loss += loss_pl
-
         iter_losses.append(loss_pl_val if loss_pl_val is not None else 0.0)
-
         # Log to TensorBoard
         if writer is not None and global_step is not None:
             writer.add_scalar('pseudolabel_ce_loss/per_step',
                               iter_losses[-1],
-                              global_step * num_iterations + i)
+                              global_step * max_iterations + i)
             writer.add_scalar(f'pseudolabel_ce_loss/iter_{i}',
                               iter_losses[-1],
                               global_step)
             writer.add_scalar('energy_loss/per_step',
                               loss_energy.item(),
-                              global_step * num_iterations + i)
+                              global_step * max_iterations + i)
             writer.add_scalar('total_loss/per_step',
                               loss.item(),
-                              global_step * num_iterations + i)
-
+                              global_step * max_iterations + i)
         loss.backward()
         optimizer.step()
-        
+        actual_iters += 1
+        # Early stopping logic (only if pseudolabel loss is available)
+        curr_loss = loss_pl_val if loss_pl_val is not None else loss.item()
+        if curr_loss + min_delta < best_loss:
+            best_loss = curr_loss
+            steps_since_improve = 0
+        else:
+            steps_since_improve += 1
+        if steps_since_improve >= patience:
+            break
     # Final prediction
     model_seg.eval()
     with torch.no_grad():
@@ -178,7 +184,7 @@ def adapt_and_predict(model_seg_base, energy_model, image_tensor,
     # Return model state so the next slice can continue adapting
     out_state = {'model': model_seg, 'optimizer': optimizer}
         
-    return final_cls, final_probs, confidence_map, iter_losses, out_state
+    return final_cls, final_probs, confidence_map, iter_losses, out_state, actual_iters
 
 # ──────────────────────────────────────────────────────────────────────
 # Metrics (Copied from eval.py)
